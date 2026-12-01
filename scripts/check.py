@@ -371,35 +371,66 @@ def check_generated(directory, name, modules):
                 raise RuntimeError('Generated list contract failed')
 
 
+def run_race_checks():
+    run('go', 'test', '-count=1', '-race', '.', './apierr', './app', './host', './host/modbus', './middleware', './console', './errors',
+        './cli', './sdk', './internalsdk', './db', './db/all', './db/clickhouse', './db/gaussdb', './db/migrate',
+        './db/mysql', './db/postgres', './db/sqlite', './stream', './cron',
+        './pkg', './pkg/binder', './pkg/cache', './pkg/election', './pkg/modbus', './pkg/safety',
+        './conf', './conf/viperhook', './idempotence', './auth', './logger', './metrics', './proxy',
+        './httpintegration', './httpintegration/all', './redis', './pubsub', './version', './swagger', './swagger/swaggo',
+        './examples/streaming-service/...', './examples/postgresql-service/...')
+    run('go', 'test', '-count=1', '-race', './service', './sdk/go/...', cwd=EXAMPLES[0])
+
+
+def run_python_tests():
+    run(sys.executable, '-B', '-m', 'unittest', 'discover', '-s', 'scripts', '-p', 'test_*.py')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--fast', action='store_true',
                         help='Run version, module, race and Python checks without Docker or example smoke tests.')
+    parser.add_argument('--stage', choices=('all', 'lint', 'race', 'examples'), default='all',
+                        help='Run only the specified verification stage (CI parallel execution).')
     args = parser.parse_args(argv)
-    check_release_versions()
-    required_commands = ('go', 'gorgeous') if args.fast else ('go', 'gorgeous', 'make')
-    for command in required_commands:
+    if args.fast and args.stage != 'all':
+        parser.error('--fast cannot be combined with a specific --stage')
+
+    stage = 'fast' if args.fast else args.stage
+    required_commands_by_stage = {
+        'fast': ('go', 'gorgeous'),
+        'lint': ('go', 'gorgeous'),
+        'race': ('go',),
+        'examples': ('go', 'gorgeous', 'make'),
+        'all': ('go', 'gorgeous', 'make'),
+    }
+    for command in required_commands_by_stage[stage]:
         if shutil.which(command) is None:
             raise RuntimeError(f'Missing required command: {command}')
+
+    if stage in ('all', 'fast', 'lint'):
+        check_release_versions()
+
     # Turn termination into an exception so the contexts still remove owned resources.
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
     with contextlib.ExitStack() as fixtures:
-        if not args.fast:
-            dsn = fixtures.enter_context(postgres_database())
-            mysql_dsn = fixtures.enter_context(mysql_database())
-            ENV.update(SERVER_GO_TEST_POSTGRES_DSN=dsn, SERVER_GO_TEST_MYSQL_DSN=mysql_dsn, DATABASE_URL=dsn)
-        for module in [ROOT, *EXAMPLES]:
-            check_module(module)
-        run('go', 'test', '-count=1', '-race', '.', './apierr', './app', './host', './host/modbus', './middleware', './console', './errors',
-            './cli', './sdk', './internalsdk', './db', './db/all', './db/clickhouse', './db/gaussdb', './db/migrate',
-            './db/mysql', './db/postgres', './db/sqlite', './stream', './cron',
-            './pkg', './pkg/binder', './pkg/cache', './pkg/election', './pkg/modbus', './pkg/safety',
-            './conf', './conf/viperhook', './idempotence', './auth', './logger', './metrics', './proxy',
-            './httpintegration', './httpintegration/all', './redis', './pubsub', './version', './swagger', './swagger/swaggo',
-            './examples/streaming-service/...', './examples/postgresql-service/...')
-        run('go', 'test', '-count=1', '-race', './service', './sdk/go/...', cwd=EXAMPLES[0])
-        run(sys.executable, '-B', '-m', 'unittest', 'discover', '-s', 'scripts', '-p', 'test_*.py')
-        if not args.fast:
+        if stage in ('all', 'race'):
+            dsn = os.environ.get('SERVER_GO_TEST_POSTGRES_DSN') or fixtures.enter_context(postgres_database())
+            mysql_dsn = os.environ.get('SERVER_GO_TEST_MYSQL_DSN') or fixtures.enter_context(mysql_database())
+            ENV.update(SERVER_GO_TEST_POSTGRES_DSN=dsn, SERVER_GO_TEST_MYSQL_DSN=mysql_dsn,
+                       DATABASE_URL=os.environ.get('DATABASE_URL') or dsn)
+        elif stage == 'examples':
+            dsn = os.environ.get('DATABASE_URL') or fixtures.enter_context(postgres_database())
+            ENV.update(SERVER_GO_TEST_POSTGRES_DSN=dsn, DATABASE_URL=dsn)
+
+        if stage in ('all', 'fast', 'lint'):
+            for module in [ROOT, *EXAMPLES]:
+                check_module(module)
+        if stage in ('all', 'fast', 'race'):
+            run_race_checks()
+        if stage in ('all', 'fast', 'lint'):
+            run_python_tests()
+        if stage in ('all', 'examples'):
             with tempfile.TemporaryDirectory(prefix='server-go-check-') as temporary:
                 directory = Path(temporary)
                 check_examples(directory)

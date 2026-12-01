@@ -2,18 +2,25 @@ name: Check
 
 on:
   push:
+    branches:
+      - main
   pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
+env:
+  CGO_ENABLED: '1'
+  GOWORK: 'off'
+
 jobs:
-  check:
+  lint-and-unit:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      CGO_ENABLED: '1'
-      GOWORK: 'off'
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
         with:
@@ -21,15 +28,28 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache-dependency-path: |
-            go.sum
-            examples/**/go.sum
-      - name: Install Python 3 and C toolchain
+          cache: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-v1-${{ runner.os }}-${{ github.job }}-${{ hashFiles('go.sum', 'examples/**/go.sum') }}
+          restore-keys: |
+            go-v1-${{ runner.os }}-${{ github.job }}-
+            go-v1-${{ runner.os }}-
+      - name: Add Go bin to PATH and ensure build toolchain
         run: |
-          sudo apt-get update
-          sudo apt-get install -y python3 build-essential
-          docker version
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          command -v python3 gcc make >/dev/null || (sudo apt-get update && sudo apt-get install -y python3 build-essential)
+      - name: Restore gorgeous v0.9.0 cache
+        id: cache-gorgeous
+        uses: actions/cache@v4
+        with:
+          path: ~/go/bin/gorgeous
+          key: gorgeous-v0.9.0-9d389e31-${{ runner.os }}-${{ runner.arch }}
       - name: Install FlyTOmeLight gorgeous v0.9.0
+        if: steps.cache-gorgeous.outputs.cache-hit != 'true'
         run: |
           tool_dir="$(mktemp -d "$RUNNER_TEMP/go_fmt.XXXXXX")"
           trap 'rm -rf "$tool_dir"' EXIT
@@ -37,5 +57,124 @@ jobs:
           test "$(git -C "$tool_dir" rev-parse HEAD)" = "9d389e31b15509ae9cbdff326499929f715db78f"
           cd "$tool_dir"
           go install ./cmd/gorgeous
-      - name: Check modules and run all examples with PostgreSQL and MySQL
-        run: make check
+      - name: Check modules, formatting, vet and Python scripts
+        run: python3 -B scripts/check.py --stage lint
+
+  race-and-db:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: servergo
+          POSTGRES_PASSWORD: servergopassword
+          POSTGRES_DB: servergo
+          POSTGRES_INITDB_ARGS: --nosync
+        ports:
+          - 5432:5432
+        options: >-
+          --tmpfs /var/lib/postgresql/data:rw,size=512m
+          --health-cmd="pg_isready -h 127.0.0.1 -U servergo -d servergo -t 1"
+          --health-interval=1s
+          --health-timeout=2s
+          --health-retries=30
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: servergopassword
+          MYSQL_USER: servergo
+          MYSQL_PASSWORD: servergopassword
+          MYSQL_DATABASE: servergo
+        ports:
+          - 3306:3306
+        options: >-
+          --tmpfs /var/lib/mysql:rw,size=1g
+          --health-cmd="mysql --protocol=TCP -h 127.0.0.1 -uservergo -pservergopassword -D servergo -e 'SELECT 1'"
+          --health-interval=2s
+          --health-timeout=5s
+          --health-retries=30
+    env:
+      SERVER_GO_TEST_POSTGRES_DSN: postgres://servergo:servergopassword@127.0.0.1:5432/servergo?sslmode=disable
+      SERVER_GO_TEST_MYSQL_DSN: servergo:servergopassword@tcp(127.0.0.1:3306)/servergo?parseTime=true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-v1-${{ runner.os }}-${{ github.job }}-${{ hashFiles('go.sum', 'examples/**/go.sum') }}
+          restore-keys: |
+            go-v1-${{ runner.os }}-${{ github.job }}-
+            go-v1-${{ runner.os }}-
+      - name: Ensure build toolchain
+        run: command -v python3 gcc >/dev/null || (sudo apt-get update && sudo apt-get install -y python3 build-essential)
+      - name: Run race detector and DB transaction tests
+        run: python3 -B scripts/check.py --stage race
+
+  examples-and-generated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: servergo
+          POSTGRES_PASSWORD: servergopassword
+          POSTGRES_DB: servergo
+          POSTGRES_INITDB_ARGS: --nosync
+        ports:
+          - 5432:5432
+        options: >-
+          --tmpfs /var/lib/postgresql/data:rw,size=512m
+          --health-cmd="pg_isready -h 127.0.0.1 -U servergo -d servergo -t 1"
+          --health-interval=1s
+          --health-timeout=2s
+          --health-retries=30
+    env:
+      DATABASE_URL: postgres://servergo:servergopassword@127.0.0.1:5432/servergo?sslmode=disable
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-v1-${{ runner.os }}-${{ github.job }}-${{ hashFiles('go.sum', 'examples/**/go.sum') }}
+          restore-keys: |
+            go-v1-${{ runner.os }}-${{ github.job }}-
+            go-v1-${{ runner.os }}-
+      - name: Add Go bin to PATH and ensure build toolchain
+        run: |
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          command -v python3 gcc make >/dev/null || (sudo apt-get update && sudo apt-get install -y python3 build-essential)
+      - name: Restore gorgeous v0.9.0 cache
+        id: cache-gorgeous
+        uses: actions/cache@v4
+        with:
+          path: ~/go/bin/gorgeous
+          key: gorgeous-v0.9.0-9d389e31-${{ runner.os }}-${{ runner.arch }}
+      - name: Install FlyTOmeLight gorgeous v0.9.0
+        if: steps.cache-gorgeous.outputs.cache-hit != 'true'
+        run: |
+          tool_dir="$(mktemp -d "$RUNNER_TEMP/go_fmt.XXXXXX")"
+          trap 'rm -rf "$tool_dir"' EXIT
+          git clone --depth 1 --branch v0.9.0 https://github.com/FlyTOmeLight/go_fmt.git "$tool_dir"
+          test "$(git -C "$tool_dir" rev-parse HEAD)" = "9d389e31b15509ae9cbdff326499929f715db78f"
+          cd "$tool_dir"
+          go install ./cmd/gorgeous
+      - name: Build and smoke-test all examples and generated projects
+        run: python3 -B scripts/check.py --stage examples
