@@ -1,3 +1,16 @@
+# 数据库驱动与事务
+
+## 驱动按需注册
+
+`server-go/db` 核心包仅依赖 `gorm.io/gorm`，不静态链接任何具体数据库驱动。使用 `db.NewDB` 或 `db.Module` 前，在进程或服务装配处按需匿名导入对应驱动子包：
+
+- PostgreSQL / Kingbase：`_ "github.com/FlyTOmeLight/server-go/db/postgres"`
+- MySQL：`_ "github.com/FlyTOmeLight/server-go/db/mysql"`
+- SQLite：`_ "github.com/FlyTOmeLight/server-go/db/sqlite"`
+- ClickHouse：`_ "github.com/FlyTOmeLight/server-go/db/clickhouse"`
+- GaussDB：`_ "github.com/FlyTOmeLight/server-go/db/gaussdb"`
+- 全量兼容导入（一次注册上述全部驱动）：`_ "github.com/FlyTOmeLight/server-go/db/all"`
+
 # 数据库事务
 
 `db.Transaction(ctx, database, options, callback)` 在传入的连接池上执行完整的 GORM 事务。成功提交，回调返回错误或 panic 时回滚，panic 继续传播。SQL 隔离级别与只读选项由调用方通过 `TransactionOptions` 显式选择，零值使用数据库默认值。

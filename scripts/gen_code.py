@@ -126,11 +126,10 @@ class MultiModuleGenerator:
         os.remove(f"{file_path}/go.sum")
         # 重写go.mod
         go_mod_content = (f"module {go_mod}\n\ngo 1.27.0\n\nrequire (\n"
-                          "\tgithub.com/FlyTOmeLight/server-go v0.17.1\n"
+                          "\tgithub.com/FlyTOmeLight/server-go v0.18.0\n"
                           "\tgithub.com/creasty/defaults v1.11.0\n"
                           "\tgithub.com/gin-gonic/gin v1.12.0\n"
                           "\tgithub.com/spf13/cobra v1.10.2\n"
-                          "\tgithub.com/swaggo/swag v1.16.6\n"
                           "\tresty.dev/v3 v3.0.0-rc.4\n"
                           ")\n")
         write_to_file(f"{file_path}/go.mod", go_mod_content)
@@ -290,14 +289,6 @@ class MultiModuleGenerator:
             write_to_file(path, content)
             # JSON is valid YAML and avoids adding a Python YAML dependency.
             write_to_file(path[:-5] + '.yaml', content)
-            go_path = path.replace('_swagger.json', '_docs.go')
-            with open(go_path, encoding='utf-8') as source:
-                go_content = source.read()
-            start = go_content.index('"paths":')
-            end = go_content.index('}`', start)
-            sections = json.dumps({'paths': document['paths'], 'definitions': document['definitions']},
-                                  ensure_ascii=False, indent=4)[1:]
-            write_to_file(go_path, go_content[:start] + sections.lstrip() + go_content[end + 1:])
 
 
 

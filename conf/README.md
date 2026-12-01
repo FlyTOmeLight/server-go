@@ -1,6 +1,6 @@
 # conf 配置占位符解析
 
-`conf` 包在加载配置时解析字符串中的占位符，并保存已解析的有效值。典型用途是避免在配置文件中明文存放密码、密钥等敏感信息。直接使用 Viper 的调用方也可采用 `DecodeHook` 扩展。
+`conf` 包在加载配置时解析字符串中的占位符，并保存已解析的有效值。典型用途是避免在配置文件中明文存放密码、密钥等敏感信息。不再强制引入 `spf13/viper`；直接使用 Viper 的调用方可通过独立子包 `conf/viperhook` 接入 `DecodeHook()`。
 
 ## 占位符语法
 
@@ -117,10 +117,10 @@ if err := manager.Snapshot().UnmarshalKey("MyService", &cfg); err != nil {
 }
 ```
 
-如果必须直接调用 viper，也可手动传入 Hook：
+如果必须直接调用 viper，可导入 `github.com/FlyTOmeLight/server-go/conf/viperhook` 传入 Hook：
 
 ```go
-viper.UnmarshalKey("MyService", &cfg, conf.DecodeHook())
+viper.UnmarshalKey("MyService", &cfg, viperhook.DecodeHook())
 ```
 
 此外 `conf.ResolveValue(text)` 可单独使用，直接解析任意字符串中的占位符。
@@ -165,7 +165,7 @@ resolvePlaceholder(kind, spec) // 按关键字分发（kind 先 ToLower）
 
 要点：
 
-- `DecodeHook()` 通过 `mapstructure.ComposeDecodeHookFunc` 把占位符解析 Hook 与 viper 默认的 `StringToTimeDurationHookFunc`、`StringToSliceHookFunc` 组合，避免覆盖 viper 原有行为（`viper.DecodeHook` 是整体替换默认 Hook 的）。
+- `viperhook.DecodeHook()` 通过 `mapstructure.ComposeDecodeHookFunc` 把占位符解析 Hook 与 viper 默认的 `StringToTimeDurationHookFunc`、`StringToSliceHookFunc` 组合，避免覆盖 viper 原有行为（`viper.DecodeHook` 是整体替换默认 Hook 的）。
 - 加解密共用 `secretCipher()` 读取显式密钥并构造 AES-GCM，保证 `ctl encrypt` 与服务端使用相同格式。
 
 ## 注意事项

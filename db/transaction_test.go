@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/HuaweiCloudDeveloper/gaussdb-go/gaussdbconn"
-	"github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -257,6 +256,10 @@ func TestTransactionCanceledCallback(t *testing.T) {
 }
 
 func TestTransactionAborted(t *testing.T) {
+	abortedSentinel := errors.New("registered abort")
+	RegisterTransactionAbortedChecker("custom-aborted", func(err error) bool {
+		return errors.Is(err, abortedSentinel)
+	})
 	for _, tc := range []struct {
 		dialect string
 		err     error
@@ -268,9 +271,8 @@ func TestTransactionAborted(t *testing.T) {
 		{dialect: "gaussdb", err: &gaussdbconn.GaussdbError{Code: "40001"}, want: true},
 		{dialect: "gaussdb", err: &gaussdbconn.GaussdbError{Code: "40P01"}, want: true},
 		{dialect: "gaussdb", err: &gaussdbconn.GaussdbError{Code: "23505"}, want: false},
-		{dialect: "mysql", err: &mysql.MySQLError{Number: 1213}, want: true},
-		{dialect: "mysql", err: &mysql.MySQLError{Number: 1205}, want: false},
-		{dialect: "mysql", err: &mysql.MySQLError{Number: 1062}, want: false},
+		{dialect: "custom-aborted", err: abortedSentinel, want: true},
+		{dialect: "custom-aborted", err: errors.New("other error"), want: false},
 		{dialect: "sqlite", err: &pgconn.PgError{Code: "40001"}, want: false},
 		{dialect: "postgres", err: errors.New("connection lost during commit"), want: false},
 	} {

@@ -118,11 +118,8 @@ class GeneratorTest(unittest.TestCase):
                 if modules != ['Module']:
                     self.assertEqual(json.loads(yaml.read_text()), spec)
                     docs = spec_file.with_name(spec_file.name.replace('_swagger.json', '_docs.go')).read_text()
-                    start = docs.index('"paths":')
-                    end = docs.index('}`', start)
-                    embedded = json.loads('{' + docs[start:end + 1])
-                    self.assertEqual(embedded['paths'], spec['paths'])
-                    self.assertEqual(embedded['definitions'], spec['definitions'])
+                    self.assertIn('swagger.Register("TestProject"', docs)
+                    self.assertNotIn('github.com/swaggo/swag', docs)
 
     def test_project_and_domain_names_do_not_replace_each_other(self):
         for name, modules in [('ModuleApp', ['Catalog', 'Order']),

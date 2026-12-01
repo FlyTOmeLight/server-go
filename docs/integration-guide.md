@@ -223,6 +223,7 @@ import (
 	"github.com/FlyTOmeLight/server-go/auth"
 	"github.com/FlyTOmeLight/server-go/conf"
 	"github.com/FlyTOmeLight/server-go/db"
+	_ "github.com/FlyTOmeLight/server-go/db/postgres"
 	"github.com/FlyTOmeLight/server-go/db/migrate"
 	"github.com/FlyTOmeLight/server-go/httpintegration"
 	"github.com/FlyTOmeLight/server-go/idempotence"
@@ -325,7 +326,7 @@ func SetupHTTP(engine *core.Engine, cfg *conf.Config) error {
 **两个关键集成注意事项**：
 - **幂等中间件位置**：`middleware.Idempotent` / `middleware.IdempotentWithStore` **不能**全局 `engine.Use`，必须挂在具体写接口路由链的**最后一个** handler（鉴权 + 业务权限校验之后，见第 5 节）。
 - **自定义 Prometheus 注册表 vs `AdminListen`**：
-  - 若使用全局 `prometheus.DefaultRegisterer`（如上例 `httpMetrics`），直接设置 `MetricsEnable = true`，启用 `AdminListen` 后 `/metrics` 自动仅在管理端口暴露，不暴露在公网业务端口。
+  - 若使用全局 `prometheus.DefaultRegisterer`（如上例 `httpMetrics`），需导入 `_ "github.com/FlyTOmeLight/server-go/metrics"`（或 `_ "github.com/FlyTOmeLight/server-go/httpintegration/all"`）并设置 `MetricsEnable = true`；启用 `AdminListen` 后 `/metrics` 自动仅在管理端口暴露，不暴露在公网业务端口。
   - 若使用完全隔离的 `reg := metrics.NewRegistry()` 且不启用 `AdminListen`，请将配置中 `MetricsEnable = false`，然后手工挂载 `engine.GET("/metrics", metrics.HandlerFor(reg))`（避免与 `httpintegration.InstallDiagnostics` 冲突）。
 - **自定义 `/readyz` 依赖检查**：`h.RegisterHealthCheck("postgres", checkFn)` 位于 `*host.HTTPHost`。若需在 `app.Run` 之外显式挂自定义就绪探针，可按 `conf.NewManager` + `logger.NewLogger` + `server.NewBootstrap` + `host.NewHTTPHost` 装配后在 `h.Run(ctx)` 前调用 `h.RegisterHealthCheck`。
 
@@ -409,7 +410,7 @@ func (c *Controller) Create(ctx *core.Context) {
 
   `NewSSE` 会在初始化时清除外层 `http.Server.WriteTimeout`，每次 `Send` / `SendWithID` / `Heartbeat` 前设置单次写入超时并立即 `Flush()`，防止空闲等待误触发超时断开。
 - **通用反向代理（`proxy`）**：`proxy.NewReverseProxy("http://upstream:8080")` 校验绝对 URL、自动设置 `X-Forwarded-*` 与 `Host`，复用连接池，失败返回 502。
-- **多服务 Swagger 实例（`swagger`）**：通过配置 `HTTPServer.SwaggerDocPrefix = "Order"`（或调用 `swagger.SwaggerWithPrefix("Order")`），避免多服务进程覆盖包级 `swagger.DocPrefix`。
+- **多服务 Swagger 实例（`swagger`）**：通过 `//go:embed *_swagger.json` 配合 `swagger.Register("Order", swaggerJSON)` 注册静态 OpenAPI 规范（导入 `_ "github.com/FlyTOmeLight/server-go/swagger"` 以启用 `httpintegration` 自动装配），并在配置中指定 `HTTPServer.SwaggerDocPrefix = "Order"`（或直接调用 `swagger.SwaggerWithPrefix("Order")`），避免多服务进程覆盖包级 `swagger.DocPrefix`。如历史代码仍使用 `swaggo/swag` 生成的模板，可空导入 `_ "github.com/FlyTOmeLight/server-go/swagger/swaggo"` 保持回退兼容。
 - **静态资源托管（`middleware.Asset`）**：在配置中通过 `HTTPServer.Assets` 分别声明公开（`AuthEnable = false`）或需鉴权后访问（`AuthEnable = true`）的静态目录；内置基于 `os.OpenRoot` 的路径越权防护、自动拒绝 `.` 开头隐藏文件及目录列表浏览，并设置 `X-Content-Type-Options: nosniff`。
 
 ---
@@ -449,7 +450,7 @@ func (c *Controller) Create(ctx *core.Context) {
   - `tm, err := cron.NewTaskManager(10*time.Second, 4, true)`，通过 `RegisterSyncHandler` 同步 `cron.NewPeriodTask(task, runPeriods, policy, enabled)`，建议调用 `tm.SetErrorHandler(...)` 接管同步/运行报错；内置 `ants` 协程池 panic 捕获、时区感知时间窗校验与优雅退出等待。
 - **选主与 Modbus**：
   - 后台高可用 Worker 使用 `pkg/election`：`NewLeaderElection(appName, ...)`（基于 Kubernetes `LeaseLock`，默认 15s 租约 / 10s 续约 / 2s 重试并带指数退避）；本地单进程开发显式传入 `NewDummyAppElection(id)`。
-  - 工业协议服务可实现 `modbus.API` 并通过 `modbus.NewDefaultModbusService(addr, port, api)` + `host.NewModbusHost(svc).Run(ctx)` 托管。
+  - 工业协议服务可实现 `modbus.API` 并通过 `modbus.NewDefaultModbusService(addr, port, api)` + `hostmodbus.NewModbusHost(svc).Run(ctx)`（`server-go/host/modbus`）托管。
 
 ---
 

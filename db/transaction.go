@@ -7,7 +7,6 @@ import (
 	"math/rand/v2"
 	"time"
 
-	"github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
 )
 
@@ -103,7 +102,7 @@ func transactionAborted(database *DB, err error) bool {
 	if !validTransactionDB(database) {
 		return false
 	}
-	switch database.Dialector.Name() {
+	switch name := database.Dialector.Name(); name {
 	case "postgres", "gaussdb":
 		var serverErr interface{ SQLState() string }
 		if !errors.As(err, &serverErr) {
@@ -111,10 +110,10 @@ func transactionAborted(database *DB, err error) bool {
 		}
 		code := serverErr.SQLState()
 		return code == "40001" || code == "40P01"
-	case "mysql":
-		var serverErr *mysql.MySQLError
-		return errors.As(err, &serverErr) && serverErr.Number == 1213
 	default:
+		if checker, ok := lookupTransactionAbortedChecker(name); ok {
+			return checker(err)
+		}
 		return false
 	}
 }

@@ -518,3 +518,82 @@ func TestTypedPlaceholderInputs(t *testing.T) {
 		t.Fatalf("typed input was not resolved into an independent snapshot: %+v", decoded)
 	}
 }
+
+func TestLoadFormatsNestedKeysAndDecoderHooks(t *testing.T) {
+	t.Setenv("SERVER_GO_FORMAT_PORT", "8081")
+	yamlPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(yamlPath, []byte(`
+AppName: yaml-app
+AppCode: 101
+RunMode: release
+HTTPServer:
+  Listen: "127.0.0.1:${env: SERVER_GO_FORMAT_PORT}"
+  TLS:
+    Enable: true
+    CertFile: cert.pem
+    KeyFile: key.pem
+Business:
+  Timeout: 2500ms
+  Tags: alpha,beta
+  EmptyTags: ""
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	yamlCfg, err := Load(yamlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tlsCfg HTTPServerTLSConfig
+	if err := yamlCfg.UnmarshalKey("HTTPServer.TLS", &tlsCfg); err != nil {
+		t.Fatal(err)
+	}
+	if !tlsCfg.Enable || tlsCfg.CertFile != "cert.pem" || tlsCfg.KeyFile != "key.pem" {
+		t.Fatalf("nested HTTPServer.TLS = %+v", tlsCfg)
+	}
+	var business struct {
+		Timeout   time.Duration
+		Tags      []string
+		EmptyTags []string
+	}
+	if err := yamlCfg.UnmarshalKey("Business", &business); err != nil {
+		t.Fatal(err)
+	}
+	if business.Timeout != 2500*time.Millisecond || !reflect.DeepEqual(business.Tags, []string{"alpha", "beta"}) ||
+		len(business.EmptyTags) != 0 {
+		t.Fatalf("business hooks decoded = %+v", business)
+	}
+
+	jsonPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(jsonPath, []byte(`{
+  "AppName": "json-app",
+  "AppCode": 102,
+  "RunMode": "test",
+  "Business": {"Count": "42"}
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	jsonCfg, err := Load(jsonPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var countCfg struct {
+		Business struct{ Count int }
+	}
+	if err := jsonCfg.Unmarshal(&countCfg); err != nil {
+		t.Fatal(err)
+	}
+	if jsonCfg.AppName != "json-app" || countCfg.Business.Count != 42 {
+		t.Fatalf("json config decoded = %+v / %+v", jsonCfg, countCfg)
+	}
+
+	unsupportedPath := filepath.Join(t.TempDir(), "config.ini")
+	if err := os.WriteFile(unsupportedPath, []byte("AppName=bad\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(
+		unsupportedPath,
+	); err == nil ||
+		!strings.Contains(err.Error(), "unsupported configuration format") {
+		t.Fatalf("expected unsupported format error, got %v", err)
+	}
+}

@@ -6,7 +6,7 @@ import (
 
 	"go.mongodb.org/mongo-driver/mongo"
 
-	serrors "github.com/FlyTOmeLight/server-go/errors"
+	serrors "github.com/FlyTOmeLight/server-go/apierr"
 )
 
 // NewError translates MongoDB errors into framework errors.

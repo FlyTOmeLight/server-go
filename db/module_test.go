@@ -1,4 +1,4 @@
-package db
+package db_test
 
 import (
 	"context"
@@ -8,6 +8,9 @@ import (
 	"testing"
 
 	"gorm.io/gorm"
+
+	"github.com/FlyTOmeLight/server-go/db"
+	_ "github.com/FlyTOmeLight/server-go/db/sqlite"
 )
 
 type closeErrorConnector struct {
@@ -21,8 +24,8 @@ func TestModuleRetainsDBOnCloseError(t *testing.T) {
 	closeErr := errors.New("driver close failed")
 	pool := sql.OpenDB(closeErrorConnector{err: closeErr})
 	t.Cleanup(func() { _ = pool.Close() })
-	database := &DB{Config: &gorm.Config{ConnPool: pool}}
-	module := &Module{DB: database}
+	database := &db.DB{Config: &gorm.Config{ConnPool: pool}}
+	module := &db.Module{DB: database}
 
 	if err := module.Close(t.Context()); !errors.Is(err, closeErr) {
 		t.Fatalf("Close returned %v, want %v", err, closeErr)
@@ -41,8 +44,8 @@ func TestModuleRetainsDBOnCloseError(t *testing.T) {
 
 func TestModuleOwnsIndependentDatabases(t *testing.T) {
 	ctx := context.Background()
-	first := &Module{Config: &Config{Driver: DriverSQLite, DB: ":memory:"}}
-	second := &Module{Config: &Config{Driver: DriverSQLite, DB: ":memory:"}}
+	first := &db.Module{Config: &db.Config{Driver: db.DriverSQLite, DB: ":memory:"}}
+	second := &db.Module{Config: &db.Config{Driver: db.DriverSQLite, DB: ":memory:"}}
 	if err := first.Initialize(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -75,12 +78,12 @@ func TestModuleOwnsIndependentDatabases(t *testing.T) {
 }
 
 func TestModuleRejectsMissingConfigAndCancelledInitialization(t *testing.T) {
-	if err := (&Module{}).Initialize(context.Background()); err == nil {
+	if err := (&db.Module{}).Initialize(context.Background()); err == nil {
 		t.Fatal("missing configuration accepted")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	module := &Module{Config: &Config{Driver: DriverSQLite, DB: ":memory:"}}
+	module := &db.Module{Config: &db.Config{Driver: db.DriverSQLite, DB: ":memory:"}}
 	if err := module.Initialize(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled initialization: %v", err)
 	}

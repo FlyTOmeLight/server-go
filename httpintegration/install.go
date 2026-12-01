@@ -5,16 +5,17 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/gin-contrib/pprof"
-
 	"github.com/FlyTOmeLight/server-go/auth"
 	"github.com/FlyTOmeLight/server-go/conf"
 	"github.com/FlyTOmeLight/server-go/console"
-	"github.com/FlyTOmeLight/server-go/metrics"
+	"github.com/FlyTOmeLight/server-go/internal/httpdiag"
 	"github.com/FlyTOmeLight/server-go/middleware"
 	core "github.com/FlyTOmeLight/server-go/pkg"
-	"github.com/FlyTOmeLight/server-go/swagger"
 )
+
+func init() {
+	httpdiag.RegisterAdminSetup(installDiagnostics)
+}
 
 // Install configures one engine before its business routes are registered.
 // The host must install its error handling and recovery before calling Install.
@@ -50,7 +51,9 @@ func InstallWithAuth(engine *core.Engine, config *conf.Config, authenticate core
 		)
 	}
 	if config.HTTPServer.AdminListen == "" {
-		InstallDiagnostics(engine, config.HTTPServer)
+		if err := installDiagnostics(engine, config.HTTPServer); err != nil {
+			return err
+		}
 	}
 	engine.GET("/feature", middleware.Feature(config.Feature))
 	middleware.Asset(config.HTTPServer.Assets, false, engine)
@@ -66,15 +69,45 @@ func InstallWithAuth(engine *core.Engine, config *conf.Config, authenticate core
 	return nil
 }
 
-// InstallDiagnostics installs the enabled profiling, metrics, and Swagger routes.
+// InstallDiagnostics installs the enabled profiling, metrics, and Swagger routes
+// whose providers have been imported.
 func InstallDiagnostics(engine *core.Engine, config conf.HTTPServerConfig) {
 	if config.PprofEnable {
-		pprof.Register(engine, "/pprof")
+		registerPprof(engine, "/pprof")
 	}
 	if config.MetricsEnable {
-		engine.GET("/metrics", metrics.Metrics())
+		if fn := httpdiag.Metrics(); fn != nil {
+			engine.GET("/metrics", fn())
+		}
 	}
 	if config.SwaggerEnable {
-		engine.GET("/swagger/*any", swagger.SwaggerWithPrefix(config.SwaggerDocPrefix))
+		if fn := httpdiag.Swagger(); fn != nil {
+			engine.GET("/swagger/*any", fn(config.SwaggerDocPrefix))
+		}
 	}
+}
+
+func installDiagnostics(engine *core.Engine, config conf.HTTPServerConfig) error {
+	if config.PprofEnable {
+		registerPprof(engine, "/pprof")
+	}
+	if config.MetricsEnable {
+		fn := httpdiag.Metrics()
+		if fn == nil {
+			return errors.New(
+				"metrics enabled but github.com/FlyTOmeLight/server-go/metrics is not imported",
+			)
+		}
+		engine.GET("/metrics", fn())
+	}
+	if config.SwaggerEnable {
+		fn := httpdiag.Swagger()
+		if fn == nil {
+			return errors.New(
+				"swagger enabled but github.com/FlyTOmeLight/server-go/swagger is not imported",
+			)
+		}
+		engine.GET("/swagger/*any", fn(config.SwaggerDocPrefix))
+	}
+	return nil
 }

@@ -12,6 +12,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/FlyTOmeLight/server-go/db"
+	_ "github.com/FlyTOmeLight/server-go/db/all"
 	serrors "github.com/FlyTOmeLight/server-go/errors"
 )
 

@@ -1,4 +1,4 @@
-package host
+package modbus
 
 import (
 	"context"
@@ -10,7 +10,7 @@ import (
 
 	"github.com/tbrandon/mbserver"
 
-	"github.com/FlyTOmeLight/server-go/pkg/modbus"
+	pkgmodbus "github.com/FlyTOmeLight/server-go/pkg/modbus"
 )
 
 type modbusRegisterFunc func(context.Context, uint8, int) (any, error)
@@ -21,7 +21,7 @@ func (f modbusRegisterFunc) GetRegister(ctx context.Context, slaveID uint8, regi
 
 func TestModbusHostCancellationWaitsForAPIAndClosesConnection(t *testing.T) {
 	called, stopped := make(chan struct{}), make(chan struct{})
-	service := modbus.NewDefaultModbusService(
+	service := pkgmodbus.NewDefaultModbusService(
 		"127.0.0.1",
 		0,
 		modbusRegisterFunc(func(ctx context.Context, _ uint8, _ int) (any, error) {
@@ -93,8 +93,8 @@ func TestModbusHostRollsBackWhenLaterServiceCannotBind(t *testing.T) {
 	_, portString, _ := net.SplitHostPort(reserved.Addr().String())
 	port, _ := strconv.Atoi(portString)
 	api := modbusRegisterFunc(func(context.Context, uint8, int) (any, error) { return uint16(1), nil })
-	first := modbus.NewDefaultModbusService("127.0.0.1", 0, api)
-	second := modbus.NewDefaultModbusService("127.0.0.1", port, api)
+	first := pkgmodbus.NewDefaultModbusService("127.0.0.1", 0, api)
+	second := pkgmodbus.NewDefaultModbusService("127.0.0.1", port, api)
 	if err := NewModbusHost(first, second).Run(context.Background()); err == nil {
 		t.Fatal("expected later service bind failure")
 	}

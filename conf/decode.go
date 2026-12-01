@@ -14,7 +14,6 @@ import (
 	"sync"
 
 	"github.com/go-viper/mapstructure/v2"
-	"github.com/spf13/viper"
 )
 
 // EnvSecretKey is the explicit AES key used for configuration secrets.
@@ -42,16 +41,6 @@ func SetSecretDecryptor(decryptor func(ciphertext string) (string, error)) {
 		defer secretDecryptorMu.Unlock()
 		secretDecryptor = decryptor
 	}
-}
-
-// DecodeHook 返回支持 ${secret: xxx}、${env: xxx}、${file: xxx} 占位符自动解析的
-// viper.DecoderConfigOption，同时保留 viper 默认的 time.Duration 与字符串切片转换 Hook
-func DecodeHook() viper.DecoderConfigOption {
-	return viper.DecodeHook(mapstructure.ComposeDecodeHookFunc(
-		ValueDecodeHookFunc(),
-		mapstructure.StringToTimeDurationHookFunc(),
-		mapstructure.StringToSliceHookFunc(","),
-	))
 }
 
 // ValueDecodeHookFunc 返回 mapstructure.DecodeHookFunc，

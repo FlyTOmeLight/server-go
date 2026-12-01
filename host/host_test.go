@@ -25,7 +25,9 @@ import (
 	"github.com/FlyTOmeLight/server-go/conf"
 	"github.com/FlyTOmeLight/server-go/httpintegration"
 	"github.com/FlyTOmeLight/server-go/logger"
+	_ "github.com/FlyTOmeLight/server-go/metrics"
 	core "github.com/FlyTOmeLight/server-go/pkg"
+	_ "github.com/FlyTOmeLight/server-go/swagger"
 )
 
 type testService struct {

@@ -5,6 +5,7 @@ import (
 
 	"github.com/FlyTOmeLight/server-go/app"
 	"github.com/FlyTOmeLight/server-go/db"
+	_ "github.com/FlyTOmeLight/server-go/db/postgres"
 )
 
 type Config struct{ DB db.Config }

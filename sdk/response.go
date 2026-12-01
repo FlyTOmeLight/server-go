@@ -9,8 +9,8 @@ import (
 
 	"resty.dev/v3"
 
+	"github.com/FlyTOmeLight/server-go/apierr"
 	"github.com/FlyTOmeLight/server-go/constants"
-	"github.com/FlyTOmeLight/server-go/errors"
 )
 
 // Complete finishes a buffered JSON request after Resty has decoded its result.
@@ -34,10 +34,10 @@ func Complete(response *resty.Response, err error) error {
 
 // DecodeError preserves the transport status and framework error metadata.
 // Non-JSON HTTP failures still return a checkable error with their actual status.
-func DecodeError(status int, body io.Reader) *errors.Error {
-	var detail errors.Error
+func DecodeError(status int, body io.Reader) *apierr.Error {
+	var detail apierr.Error
 	if err := json.NewDecoder(io.LimitReader(body, 64<<10)).Decode(&detail); err != nil || detail.Code == "" {
-		detail = errors.Error{Code: "HTTPError", Message: http.StatusText(status), StatusCode: status}
+		detail = apierr.Error{Code: "HTTPError", Message: http.StatusText(status), StatusCode: status}
 	}
 	detail.Status = status
 	if detail.StatusCode == 0 {

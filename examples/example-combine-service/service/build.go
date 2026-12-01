@@ -5,6 +5,7 @@ import (
 
 	"github.com/FlyTOmeLight/server-go/app"
 	"github.com/FlyTOmeLight/server-go/db"
+	_ "github.com/FlyTOmeLight/server-go/db/sqlite"
 	hello "github.com/FlyTOmeLight/server-go/examples/example-hello-world/service"
 	dataset "github.com/FlyTOmeLight/server-go/examples/example-service1/service"
 	service2 "github.com/FlyTOmeLight/server-go/examples/example-service2/service"

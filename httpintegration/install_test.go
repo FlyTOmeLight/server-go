@@ -9,11 +9,12 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
-	"github.com/swaggo/swag"
 
 	"github.com/FlyTOmeLight/server-go/auth"
 	"github.com/FlyTOmeLight/server-go/conf"
 	"github.com/FlyTOmeLight/server-go/constants"
+	"github.com/FlyTOmeLight/server-go/internal/httpdiag"
+	_ "github.com/FlyTOmeLight/server-go/metrics"
 	core "github.com/FlyTOmeLight/server-go/pkg"
 	"github.com/FlyTOmeLight/server-go/swagger"
 )
@@ -118,9 +119,7 @@ func TestInstallDiagnosticsUsesEngineSwaggerPrefix(t *testing.T) {
 	t.Cleanup(func() { swagger.DocPrefix = original })
 	swagger.DocPrefix = "diagnostics-default"
 	for _, prefix := range []string{"diagnostics-first", "diagnostics-second", swagger.DocPrefix} {
-		if swag.GetSwagger(prefix) == nil {
-			swag.Register(prefix, &swag.Spec{SwaggerTemplate: `{"title":"` + prefix + `"}`})
-		}
+		swagger.Register(prefix, []byte(`{"title":"`+prefix+`"}`))
 	}
 	for _, test := range []struct {
 		prefix, want string
@@ -226,5 +225,33 @@ func TestInstallInReleaseModeRequiresExplicitAuthentication(t *testing.T) {
 		if writer.Code != http.StatusOK || writer.Body.String() != "custom-user" {
 			t.Errorf("AuthType %q: status=%d body=%s", authType, writer.Code, writer.Body.String())
 		}
+	}
+}
+
+func TestInstallReturnsClearErrorWhenDiagnosticProviderMissing(t *testing.T) {
+	origMetrics := httpdiag.Metrics()
+	origSwagger := httpdiag.Swagger()
+	t.Cleanup(func() {
+		httpdiag.RegisterMetrics(origMetrics)
+		httpdiag.RegisterSwagger(origSwagger)
+	})
+
+	httpdiag.RegisterMetrics(nil)
+	err := InstallWithAuth(gin.New(), &conf.Config{
+		RunMode:    conf.RunModeTest,
+		HTTPServer: conf.HTTPServerConfig{MetricsEnable: true},
+	}, func(c *core.Context) { c.Next() })
+	if err == nil || !strings.Contains(err.Error(), "server-go/metrics") {
+		t.Fatalf("expected missing metrics provider error, got %v", err)
+	}
+	httpdiag.RegisterMetrics(origMetrics)
+
+	httpdiag.RegisterSwagger(nil)
+	err = InstallWithAuth(gin.New(), &conf.Config{
+		RunMode:    conf.RunModeTest,
+		HTTPServer: conf.HTTPServerConfig{SwaggerEnable: true},
+	}, func(c *core.Context) { c.Next() })
+	if err == nil || !strings.Contains(err.Error(), "server-go/swagger") {
+		t.Fatalf("expected missing swagger provider error, got %v", err)
 	}
 }

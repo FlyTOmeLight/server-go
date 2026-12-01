@@ -1,4 +1,4 @@
-package db
+package db_test
 
 import (
 	"context"
@@ -13,6 +13,10 @@ import (
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
+
+	"github.com/FlyTOmeLight/server-go/db"
+	_ "github.com/FlyTOmeLight/server-go/db/mysql"
+	_ "github.com/FlyTOmeLight/server-go/db/postgres"
 )
 
 func TestTransactionDatabases(t *testing.T) {
@@ -59,11 +63,13 @@ func TestTransactionDatabases(t *testing.T) {
 						var err error
 						func() {
 							defer func() { gotPanic = recover() }()
-							err = Transaction(
+							err = db.Transaction(
 								context.Background(),
 								database,
-								TransactionOptions{Isolation: sql.LevelReadCommitted},
-								func(tx *DB) error {
+								db.TransactionOptions{
+									Isolation: sql.LevelReadCommitted,
+								},
+								func(tx *db.DB) error {
 									if err := tx.Exec(
 										"INSERT INTO transaction_probe VALUES (1, 1)",
 									).Error; err != nil {
@@ -114,11 +120,11 @@ func TestTransactionDatabases(t *testing.T) {
 				).Error; err != nil {
 					t.Fatal(err)
 				}
-				err := Transaction(
+				err := db.Transaction(
 					context.Background(),
 					database,
-					TransactionOptions{Isolation: sql.LevelReadCommitted},
-					func(tx *DB) error {
+					db.TransactionOptions{Isolation: sql.LevelReadCommitted},
+					func(tx *db.DB) error {
 						var before, after int
 						if err := tx.Raw("SELECT value FROM transaction_probe WHERE id = 1").
 							Scan(&before).
@@ -148,15 +154,15 @@ func TestTransactionDatabases(t *testing.T) {
 			})
 			t.Run("read only", func(t *testing.T) {
 				attempts := 0
-				err := Transaction(
+				err := db.Transaction(
 					context.Background(),
 					database,
-					TransactionOptions{
+					db.TransactionOptions{
 						Isolation: sql.LevelReadCommitted,
 						ReadOnly:  true,
-						Retry:     &TransactionRetry{MaxAttempts: 3, Timeout: time.Second},
+						Retry:     &db.TransactionRetry{MaxAttempts: 3, Timeout: time.Second},
 					},
-					func(tx *DB) error {
+					func(tx *db.DB) error {
 						attempts++
 						return tx.Exec("INSERT INTO transaction_probe VALUES (3, 3)").Error
 					},
@@ -175,13 +181,13 @@ func TestTransactionDatabases(t *testing.T) {
 					t.Fatal(err)
 				}
 				attempts := 0
-				err := Transaction(
+				err := db.Transaction(
 					context.Background(),
 					database,
-					TransactionOptions{
-						Retry: &TransactionRetry{MaxAttempts: 3, Timeout: time.Second},
+					db.TransactionOptions{
+						Retry: &db.TransactionRetry{MaxAttempts: 3, Timeout: time.Second},
 					},
-					func(tx *DB) error {
+					func(tx *db.DB) error {
 						attempts++
 						return tx.Exec("INSERT INTO transaction_probe VALUES (1, 1)").Error
 					},
@@ -197,11 +203,11 @@ func TestTransactionDatabases(t *testing.T) {
 				if backend.name == "mysql" {
 					query = "SELECT SLEEP(10)"
 				}
-				err := Transaction(
+				err := db.Transaction(
 					ctx,
 					database,
-					TransactionOptions{},
-					func(tx *DB) error { return tx.Exec(query).Error },
+					db.TransactionOptions{},
+					func(tx *db.DB) error { return tx.Exec(query).Error },
 				)
 				if !errors.Is(err, context.DeadlineExceeded) {
 					t.Fatalf("error=%v", err)
@@ -230,18 +236,18 @@ func TestTransactionDatabases(t *testing.T) {
 				for first := 1; first <= 2; first++ {
 					go func(first int) {
 						attempts := 0
-						err := Transaction(
+						err := db.Transaction(
 							ctx,
 							database,
-							TransactionOptions{
+							db.TransactionOptions{
 								Isolation: sql.LevelReadCommitted,
-								Retry: &TransactionRetry{
+								Retry: &db.TransactionRetry{
 									MaxAttempts: 3,
 									Timeout:     10 * time.Second,
 									Delay:       time.Millisecond,
 								},
 							},
-							func(tx *DB) error {
+							func(tx *db.DB) error {
 								attempts++
 								err := tx.Exec(
 									"UPDATE transaction_probe SET value = value + 1 WHERE id = ?",

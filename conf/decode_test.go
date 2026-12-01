@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -208,19 +207,16 @@ func TestUnmarshalKeyWithPlaceholder(t *testing.T) {
 		Password string
 	}
 
-	viper.Set("TestPlaceholder", map[string]any{
-		"User":     "${env: TEST_CONF_USER}",
-		"Password": "${secret: cipher-text}",
-	})
-	defer viper.Set("TestPlaceholder", nil)
-
 	var config testConfig
 	snapshot, err := FromSettings(
 		map[string]any{
-			"AppName":         "test",
-			"AppCode":         100,
-			"RunMode":         "release",
-			"TestPlaceholder": viper.Get("TestPlaceholder"),
+			"AppName": "test",
+			"AppCode": 100,
+			"RunMode": "release",
+			"TestPlaceholder": map[string]any{
+				"User":     "${env: TEST_CONF_USER}",
+				"Password": "${secret: cipher-text}",
+			},
 		},
 	)
 	require.NoError(t, err)

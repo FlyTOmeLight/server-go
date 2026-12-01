@@ -1,4 +1,5 @@
-package host
+// Package modbus provides a lifecycle host for pkg/modbus services.
+package modbus
 
 import (
 	"context"
@@ -7,19 +8,19 @@ import (
 	"sync"
 	"time"
 
-	"github.com/FlyTOmeLight/server-go/pkg/modbus"
+	pkgmodbus "github.com/FlyTOmeLight/server-go/pkg/modbus"
 )
 
 // ModbusHost owns the lifecycle of its service instances. The application owns
 // process signals and supplies their cancellation through Run's context.
 type ModbusHost struct {
-	services []*modbus.DefaultModbusService
+	services []*pkgmodbus.DefaultModbusService
 	mu       sync.Mutex
 	run      bool
 }
 
-func NewModbusHost(services ...*modbus.DefaultModbusService) *ModbusHost {
-	return &ModbusHost{services: append([]*modbus.DefaultModbusService(nil), services...)}
+func NewModbusHost(services ...*pkgmodbus.DefaultModbusService) *ModbusHost {
+	return &ModbusHost{services: append([]*pkgmodbus.DefaultModbusService(nil), services...)}
 }
 
 func (h *ModbusHost) Run(ctx context.Context) (result error) {
@@ -38,7 +39,7 @@ func (h *ModbusHost) Run(ctx context.Context) (result error) {
 	}
 
 	workerCtx, cancel := context.WithCancel(ctx)
-	started := make([]*modbus.DefaultModbusService, 0, len(h.services))
+	started := make([]*pkgmodbus.DefaultModbusService, 0, len(h.services))
 	var waiters sync.WaitGroup
 	defer func() {
 		cancel()

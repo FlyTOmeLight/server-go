@@ -9,7 +9,6 @@ require (
 	github.com/creasty/defaults v1.11.0
 	github.com/dapr/go-sdk v1.15.0
 	github.com/fsnotify/fsnotify v1.10.1
-	github.com/gin-contrib/pprof v1.5.6
 	github.com/gin-contrib/sse v1.1.2
 	github.com/gin-gonic/gin v1.12.0
 	github.com/go-playground/validator/v10 v10.30.5
@@ -27,7 +26,6 @@ require (
 	github.com/spf13/viper v1.21.0
 	github.com/stretchr/testify v1.12.1
 	github.com/swaggo/files v1.0.1
-	github.com/swaggo/gin-swagger v1.6.1
 	github.com/swaggo/swag v1.16.6
 	github.com/tbrandon/mbserver v0.0.0-20231208015628-36eb59221ac2
 	go.mongodb.org/mongo-driver v1.17.10

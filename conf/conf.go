@@ -1,8 +1,8 @@
 package conf
 
 import (
-	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -10,12 +10,14 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/BurntSushi/toml"
 	"github.com/fsnotify/fsnotify"
-	"github.com/spf13/viper"
+	"github.com/go-viper/mapstructure/v2"
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -33,62 +35,182 @@ func Load(path string) (*Config, error) {
 			path = DefaultConfigPath
 		}
 	}
-	v := viper.New()
-	v.SetConfigFile(path)
-	if err := v.ReadInConfig(); err != nil {
+	raw, err := loadSettingsFile(path)
+	if err != nil {
 		return nil, fmt.Errorf("read configuration: %w", err)
 	}
-	return resolveConfig(v)
+	return resolveConfig(raw)
 }
 
 // FromSettings creates a validated configuration from caller-owned settings.
 func FromSettings(settings map[string]any) (*Config, error) {
-	v := viper.New()
-	if err := v.MergeConfigMap(cloneMap(settings)); err != nil {
-		return nil, err
-	}
-	return resolveConfig(v)
+	return resolveConfig(normalizeMap(cloneMap(settings)))
 }
 
 // resolveConfig freezes placeholder values before a configuration is decoded or published.
-func resolveConfig(v *viper.Viper) (*Config, error) {
-	settings, err := resolveSettings(v.AllSettings())
+func resolveConfig(raw map[string]any) (*Config, error) {
+	settings, err := resolveSettings(raw)
 	if err != nil {
 		return nil, fmt.Errorf("resolve configuration: %w", err)
 	}
-	resolved := viper.New()
-	if err := resolved.MergeConfigMap(settings); err != nil {
-		return nil, err
-	}
-	return decodeConfig(resolved)
+	return decodeConfig(normalizeMap(settings))
 }
 
-func decodeConfig(v *viper.Viper) (*Config, error) {
+func decodeConfig(settings map[string]any) (*Config, error) {
 	var config Config
-	if err := v.Unmarshal(&config); err != nil {
+	if err := decodeValue(settings, &config); err != nil {
 		return nil, fmt.Errorf("decode configuration: %w", err)
 	}
 	if err := config.check(); err != nil {
 		return nil, err
 	}
-	config.settings = cloneMap(v.AllSettings())
+	config.settings = cloneMap(settings)
 	// Store effective defaults in the snapshot so later reloads compare like values.
 	data, err := toml.Marshal(config)
 	if err != nil {
 		return nil, err
 	}
-	effective := viper.New()
-	effective.SetConfigType("toml")
-	if err := effective.ReadConfig(bytes.NewReader(data)); err != nil {
+	var effectiveRaw map[string]any
+	if err := toml.Unmarshal(data, &effectiveRaw); err != nil {
 		return nil, err
 	}
+	effective := normalizeMap(effectiveRaw)
 	for _, key := range []string{"appname", "appcode", "runmode", "feature", "deploymode", "services", "httpserver", "fakeauth"} {
 		delete(config.settings, key)
-		if value, ok := effective.AllSettings()[key]; ok {
+		if value, ok := effective[key]; ok {
 			config.settings[key] = cloneValue(value)
 		}
 	}
 	return &config, nil
+}
+
+func loadSettingsFile(path string) (map[string]any, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var raw map[string]any
+	switch strings.ToLower(filepath.Ext(path)) {
+	case "", ".toml":
+		if err := toml.Unmarshal(data, &raw); err != nil {
+			return nil, err
+		}
+	case ".yaml", ".yml":
+		if err := yaml.Unmarshal(data, &raw); err != nil {
+			return nil, err
+		}
+	case ".json":
+		if err := json.Unmarshal(data, &raw); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("unsupported configuration format %q", filepath.Ext(path))
+	}
+	return normalizeMap(raw), nil
+}
+
+func normalizeMap(input map[string]any) map[string]any {
+	output := make(map[string]any, len(input))
+	for key, value := range input {
+		output[strings.ToLower(key)] = normalizeValue(value)
+	}
+	return output
+}
+
+func normalizeValue(value any) any {
+	if value == nil {
+		return nil
+	}
+	if m, ok := value.(map[string]any); ok {
+		return normalizeMap(m)
+	}
+	v := reflect.ValueOf(value)
+	switch v.Kind() {
+	case reflect.Map:
+		if v.IsNil() {
+			return nil
+		}
+		if v.Type().Key().Kind() == reflect.String {
+			out := make(map[string]any, v.Len())
+			for entries := v.MapRange(); entries.Next(); {
+				out[strings.ToLower(entries.Key().String())] = normalizeValue(
+					entries.Value().Interface(),
+				)
+			}
+			return out
+		}
+	case reflect.Slice:
+		if v.IsNil() {
+			return nil
+		}
+		out := make([]any, v.Len())
+		for i := range v.Len() {
+			out[i] = normalizeValue(v.Index(i).Interface())
+		}
+		return out
+	case reflect.Array:
+		out := make([]any, v.Len())
+		for i := range v.Len() {
+			out[i] = normalizeValue(v.Index(i).Interface())
+		}
+		return out
+	}
+	return value
+}
+
+func stringToWeakSliceHookFunc(sep string) mapstructure.DecodeHookFunc {
+	return func(f reflect.Type, t reflect.Type, data any) (any, error) {
+		if f.Kind() != reflect.String || t.Kind() != reflect.Slice {
+			return data, nil
+		}
+		raw := data.(string)
+		if raw == "" {
+			return []string{}, nil
+		}
+		return strings.Split(raw, sep), nil
+	}
+}
+
+func decodeValue(input any, target any) error {
+	decoder, err := mapstructure.NewDecoder(&mapstructure.DecoderConfig{
+		Metadata:         nil,
+		WeaklyTypedInput: true,
+		Result:           target,
+		DecodeHook: mapstructure.ComposeDecodeHookFunc(
+			mapstructure.StringToTimeDurationHookFunc(),
+			stringToWeakSliceHookFunc(","),
+		),
+	})
+	if err != nil {
+		return err
+	}
+	return decoder.Decode(input)
+}
+
+func lookupKey(settings map[string]any, key string) (any, bool) {
+	if settings == nil {
+		return nil, false
+	}
+	lower := strings.ToLower(key)
+	if value, ok := settings[lower]; ok {
+		return value, true
+	}
+	if !strings.Contains(lower, ".") {
+		return nil, false
+	}
+	var current any = settings
+	for _, part := range strings.Split(lower, ".") {
+		m, ok := current.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		next, exists := m[part]
+		if !exists {
+			return nil, false
+		}
+		current = next
+	}
+	return current, true
 }
 
 // UnmarshalKey decodes the effective values of a section in this snapshot.
@@ -96,14 +218,11 @@ func (c *Config) UnmarshalKey(key string, target any) error {
 	if c == nil {
 		return errors.New("configuration is nil")
 	}
-	v := viper.New()
-	if err := v.MergeConfigMap(cloneMap(c.settings)); err != nil {
-		return err
-	}
-	if !v.IsSet(key) {
+	value, ok := lookupKey(c.settings, key)
+	if !ok {
 		return fmt.Errorf("configuration section %s is missing", key)
 	}
-	return v.UnmarshalKey(key, target)
+	return decodeValue(cloneValue(value), target)
 }
 
 // Unmarshal decodes all snapshot settings without changing another configuration.
@@ -111,11 +230,7 @@ func (c *Config) Unmarshal(target any) error {
 	if c == nil {
 		return errors.New("configuration is nil")
 	}
-	v := viper.New()
-	if err := v.MergeConfigMap(cloneMap(c.settings)); err != nil {
-		return err
-	}
-	return v.Unmarshal(target)
+	return decodeValue(cloneMap(c.settings), target)
 }
 
 // Clone transfers an independent snapshot to the caller.
@@ -230,12 +345,11 @@ func NewManagerFromConfig(config *Config) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	v := viper.New()
-	v.SetConfigType("toml")
-	if err = v.ReadConfig(bytes.NewReader(data)); err != nil {
+	var raw map[string]any
+	if err = toml.Unmarshal(data, &raw); err != nil {
 		return nil, err
 	}
-	normalized, err := decodeConfig(v)
+	normalized, err := decodeConfig(normalizeMap(raw))
 	if err != nil {
 		return nil, err
 	}

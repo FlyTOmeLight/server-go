@@ -33,7 +33,7 @@ curl http://127.0.0.1:8080/hello
 
 ```sh
 go mod init github.com/your-org/your-service
-go get github.com/FlyTOmeLight/server-go@v0.17.1
+go get github.com/FlyTOmeLight/server-go@v0.18.0
 go mod tidy
 go run ./cmd/server
 ```
@@ -55,7 +55,7 @@ go mod tidy
 go build ./cmd/server ./cmd/cli
 ```
 
-生成器使用 HelloWorld 模板，并引用发布版框架 v0.17.1。按项目需求调整配置，API 文档可通过示例 Makefile 的 `doc` 目标重新生成。
+生成器使用 HelloWorld 模板，并引用发布版框架 v0.18.0。按项目需求调整配置，API 文档可通过示例 Makefile 的 `doc` 目标重新生成。
 
 ## 可运行示例
 
@@ -78,19 +78,19 @@ go build ./cmd/server ./cmd/cli
 | --- | --- |
 | 根包 (`server`) | `Module` 接口、`NewBootstrap`（失败回滚、逆序关闭）、HTTP/Dapr 响应助手（`OK`、`Abort`） |
 | `app` | 泛型入口 `app.Run[T]`、`Options`、`Runtime`（单次解析类型化配置、初始化资源、配置监听、逆序关闭） |
-| `conf` | `Manager`、`Load`/`FromSettings`、`${env:}`/`${file:}`/`${secret:}` 占位符解析、AES-GCM 加解密与防抖监听 `Watch`（支持 K8s ConfigMap `..data`） |
-| `host` | `HTTPHost`（路由构建、热更新/重启边界、健康探针、`AdminListen`、TLS/mTLS、`UseH2C`、优雅停机）与 `ModbusHost` |
-| `httpintegration` | `Install`、`InstallWithAuth`、`InstallDiagnostics`（统一装配调试日志、诊断端点、`/feature`、静态资源、Console 代理与鉴权） |
+| `conf` / `conf/viperhook` | `Manager`、`Load`/`FromSettings`、`${env:}`/`${file:}`/`${secret:}` 占位符解析、AES-GCM 加解密与防抖监听 `Watch`（支持 K8s ConfigMap `..data`）；`conf/viperhook.DecodeHook()` 为 Viper 提供可选适配 |
+| `host` | `HTTPHost`（路由构建、热更新/重启边界、健康探针、`AdminListen`、TLS/mTLS、`UseH2C`、优雅停机）；与可选诊断包解耦；`ModbusHost` 位于 `host/modbus` |
+| `httpintegration` / `httpintegration/all` | `Install`、`InstallWithAuth`、`InstallDiagnostics`（装配调试日志、内置 stdlib `pprof`、`/feature`、静态资源、Console 代理与鉴权）；开启 `MetricsEnable`/`SwaggerEnable` 时需按需导入 `metrics`、`swagger` 或 `httpintegration/all` |
 | `auth` | `Identity`（同步至 `context.Context`）、`Use`、`FakeAuth`、`BearerTokens`、`TrustedIdentityHeaders`、`InternalPropagatedIdentity`、`Impersonate` |
 | `middleware` | 请求 ID、请求日志、Recovery、健康检查、`Tracing`、`CORS`、`SecurityHeaders`、`RateLimit`/`MaxInFlight`、`RequestTimeout`、`MaxBodyBytes`、`Idempotent`、`HTTPAuthorization`、`LicenseAuth`、`Asset`、`Debug`、`Feature` |
 | `idempotence` | `Store` 接口、本地有界 `Controller`（`New`/`NewWithOptions`）与基于 Redis Lua 脚本的多副本 `RedisStore` |
-| `errors` | 统一 `Error` 契约、`Abort`/`AbortWithError`、`ErrorHandler`（含 API 错误码转换）、标准库 `%w` 兼容的 `Wrap`/`WithMessage` |
+| `errors` / `apierr` | 零依赖 `apierr` 定义 `Error` 契约与标准库 `%w` 兼容的 `Wrap`/`WithMessage`；`errors` 保留 Gin 兼容别名及 `Abort`/`AbortWithError`/`ErrorHandler` |
 | `logger` | 基于 Zap 与 Lumberjack 的分级分流日志、`WithContext`/`FromContext`（自动提取 `requestId`/`traceId`/`spanId`）及 `log/slog` 桥接（`With`/`SlogHandler`/`Slog`） |
 | `metrics` | 默认 Prometheus 端点 `Metrics()`，以及独立注册表 `NewRegistry`、`HandlerFor` 与低基数 HTTP 路由指标 `NewHTTPMetrics` |
 | `stream` | `NewSSE`：管理 SSE 响应头、`Send`/`SendWithID`/`Heartbeat` 逐事件刷新与分段写入超时控制 |
 | `console` | FE 与 OpenAPI 适配器反向代理 `RegisterConsoleAPI`（`GET`/`POST`/`PUT`/`PATCH`/`DELETE`、响应包装、gzip、SSE、WebSocket 重路由） |
 | `proxy` | 通用 HTTP 反向代理 `NewReverseProxy`（目标 URL 校验、`X-Forwarded-*`、连接池复用） |
-| `swagger` | `Swagger()` 与按引擎隔离的 `SwaggerWithPrefix(prefix)`，配合 `conf.HTTPServerConfig.SwaggerDocPrefix` 支持多服务实例 |
+| `swagger` / `swagger/swaggo` | `Register`/`RegisterReader`（支持 `go:embed` 静态 OpenAPI JSON 注册）、`Swagger()` 与按引擎隔离的 `SwaggerWithPrefix(prefix)`；`swagger/swaggo` 提供旧版 `swaggo/swag` 兼容回退 |
 | `version` | 构建信息注入变量、`Version()` 处理器与标准库 `GetVersionByURL`/`GetVersionByURLContext` |
 | `db` / `db/migrate` / `db/mongodb` | 六种 SQL 驱动与池校验、参数脱敏 GORM 日志、`db.Transaction`、`UTCTime`/`Time`；`db/migrate` 版本化迁移；解耦的 `db/mongodb` 客户端、`Time` 与 `NewError` |
 | `redis` / `pubsub` / `cron` | `NewRedis`/`NewRedisLazy` 与 `redis.Module`；Dapr 订阅 `Registry` 与可复用连接的 `Publisher`；`TaskManager`/`PeriodTask` 调度器 |
@@ -200,6 +200,14 @@ make check-fast  # 本地快速校验：版本一致性 + 全模块测试/格式
 
 - **依赖基线**：Go `1.27.0`；Kubernetes 组件固定使用 `v0.37.1` 与配套 `kube-openapi`（`v0.0.0-20260721132016-d427ff9ee9ad`），避免 schema v6 类型不一致。
 - **发布规则**：影响调用方的修复或功能合入 `main` 后打版本标签（兼容修复升 patch，新增能力或 `v0.x` 不兼容调整升 minor 并附迁移说明）；不重写既有标签，每次发版前必须同步检查并更新 [README.md](README.md) 与 [docs/integration-guide.md](docs/integration-guide.md)（能力清单、接入示例、配置边界与发布说明），同时更新示例依赖与 `scripts/gen_code.py`（版本号一致由 `scripts/check.py` 自动校验）。
+
+## v0.18.0
+
+- **数据库驱动子包按需注册（含迁移提示）**：根 `db` 包不再静态导入 MySQL、PostgreSQL/Kingbase、SQLite、ClickHouse 与 GaussDB 驱动（`db/gorm.go` 通过 `db.RegisterDriver` / `db.RegisterErrorMapper` / `db.RegisterTransactionAbortedChecker` 按需装配）。业务服务通过空导入 `_ "github.com/FlyTOmeLight/server-go/db/postgres"`（或 `db/mysql`、`db/sqlite`、`db/clickhouse`、`db/gaussdb`、`db/all`）注册所需驱动；纯 PostgreSQL / MySQL / 无 DB 服务不再被迫拉入 CGO 与 `go-sqlite3`。
+- **`host/modbus` 与零依赖 `apierr` 拆分**：`ModbusHost` 从 `host` 迁入独立包 `host/modbus`，非工业串口服务不再引入 `pkg/modbus` 与串口依赖。新增零第三方依赖的 `apierr` 包定义 `Error` 模型及 `%w` 包装助手，`sdk` 与 `db` 迁移至 `apierr`；`errors` 保留 `type Error = apierr.Error` 类型别名及原有 Gin 助手以保持完全兼容。
+- **`host` 与 `httpintegration` 诊断解耦**：`host` 不再静态依赖 `httpintegration`、`metrics`、`swagger` 与 `console`；`httpintegration` 使用标准库 `net/http/pprof` 替换 `github.com/gin-contrib/pprof`，并将 `metrics` 与 `swagger` 改为按需导入注册（开启 `MetricsEnable`/`SwaggerEnable` 时需导入对应包或便利包 `_ "github.com/FlyTOmeLight/server-go/httpintegration/all"`）。
+- **静态嵌入式 Swagger（含迁移提示）**：`swagger` 移除运行期 `github.com/swaggo/swag` 与 `github.com/swaggo/gin-swagger` 依赖，新增 `swagger.Register` / `swagger.RegisterReader` 以支持通过 `//go:embed *_swagger.json` 注册静态 OpenAPI 规范（`make doc` 建议附加 `--ot json,yaml`）；旧版 `swaggo/swag` 生成模板可空导入 `_ "github.com/FlyTOmeLight/server-go/swagger/swaggo"` 保持兼容。
+- **`conf` 去 Viper 化（含迁移提示）**：`conf` 移除 `github.com/spf13/viper` 传递依赖，直接使用 TOML/YAML/JSON 解析与 `mapstructure/v2` 解码并保留原有占位符与快照语义；原 `conf.DecodeHook()` 迁移至独立适配包 `conf/viperhook.DecodeHook()`。
 
 ## v0.17.1
 

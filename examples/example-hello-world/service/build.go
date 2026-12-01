@@ -5,6 +5,7 @@ import (
 
 	"github.com/FlyTOmeLight/server-go/app"
 	"github.com/FlyTOmeLight/server-go/db"
+	_ "github.com/FlyTOmeLight/server-go/db/sqlite"
 	"github.com/FlyTOmeLight/server-go/swagger"
 )
 

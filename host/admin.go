@@ -4,7 +4,7 @@ import (
 	"net/http"
 
 	"github.com/FlyTOmeLight/server-go/conf"
-	"github.com/FlyTOmeLight/server-go/httpintegration"
+	"github.com/FlyTOmeLight/server-go/internal/httpdiag"
 	core "github.com/FlyTOmeLight/server-go/pkg"
 )
 
@@ -20,7 +20,9 @@ func (h *HTTPHost) buildAdminRouter(config *conf.Config) (*core.Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	httpintegration.InstallDiagnostics(engine, config.HTTPServer)
+	if err := httpdiag.InstallAdmin(engine, config.HTTPServer); err != nil {
+		return nil, err
+	}
 	return engine, nil
 }
 
