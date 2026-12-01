@@ -33,7 +33,7 @@ curl http://127.0.0.1:8080/hello
 
 ```sh
 go mod init github.com/your-org/your-service
-go get github.com/FlyTOmeLight/server-go@v0.18.0
+go get github.com/FlyTOmeLight/server-go@v0.18.1
 go mod tidy
 go run ./cmd/server
 ```
@@ -55,7 +55,7 @@ go mod tidy
 go build ./cmd/server ./cmd/cli
 ```
 
-生成器使用 HelloWorld 模板，并引用发布版框架 v0.18.0。按项目需求调整配置，API 文档可通过示例 Makefile 的 `doc` 目标重新生成。
+生成器使用 HelloWorld 模板，并引用发布版框架 v0.18.1。按项目需求调整配置，API 文档可通过示例 Makefile 的 `doc` 目标重新生成。
 
 ## 可运行示例
 
@@ -200,6 +200,10 @@ make check-fast  # 本地快速校验：版本一致性 + 全模块测试/格式
 
 - **依赖基线**：Go `1.27.0`；Kubernetes 组件固定使用 `v0.37.1` 与配套 `kube-openapi`（`v0.0.0-20260721132016-d427ff9ee9ad`），避免 schema v6 类型不一致。
 - **发布规则**：影响调用方的修复或功能合入 `main` 后打版本标签（兼容修复升 patch，新增能力或 `v0.x` 不兼容调整升 minor 并附迁移说明）；不重写既有标签，每次发版前必须同步检查并更新 [README.md](README.md) 与 [docs/integration-guide.md](docs/integration-guide.md)（能力清单、接入示例、配置边界与发布说明），同时更新示例依赖与 `scripts/gen_code.py`（版本号一致由 `scripts/check.py` 自动校验）。
+
+## v0.18.1
+
+- **校验脚本分阶段与 GitHub Actions 并行加速**：`scripts/check.py` 新增 `--stage`（`lint` / `race` / `examples` / `all`）并支持在已提供 `SERVER_GO_TEST_POSTGRES_DSN`、`SERVER_GO_TEST_MYSQL_DSN`、`DATABASE_URL` 时直接复用外部数据库服务（本地 `make check` / `make check-fast` 行为保持不变）；[.github/workflows/check.yml](.github/workflows/check.yml) 拆分为 `lint-and-unit`、`race-and-db`、`examples-and-generated` 三路并行任务，启用前缀回退 Go 缓存、`gorgeous v0.9.0` 二进制缓存与 PR 并发取消。
 
 ## v0.18.0
 
