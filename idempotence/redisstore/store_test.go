@@ -1,4 +1,4 @@
-package idempotence
+package redisstore
 
 import (
 	"context"
@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"github.com/FlyTOmeLight/server-go/idempotence"
 )
 
 type fakeRedisValue struct {
@@ -91,7 +93,7 @@ func (f *fakeRedis) Eval(ctx context.Context, script string, keys []string, args
 	case redisComplete:
 		ttl := time.Duration(args[1].(int64)) * time.Millisecond
 		f.entries[key] = fakeRedisValue{value: args[2].(string), expires: f.now.Add(ttl)}
-		return redis.NewCmdResult("OK", nil)
+		return redis.NewCmdResult(int64(1), nil)
 	case redisRelease:
 		delete(f.entries, key)
 		return redis.NewCmdResult(int64(1), nil)
@@ -102,12 +104,18 @@ func (f *fakeRedis) Eval(ctx context.Context, script string, keys []string, args
 
 func TestRedisStoreDeduplicatesAcrossReplicas(t *testing.T) {
 	backend := newFakeRedis()
-	options := RedisStoreOptions{Prefix: "test", TTL: time.Minute, PollInterval: time.Millisecond}
-	first := NewRedisStore(backend, options)
-	second := NewRedisStore(backend, options)
+	options := Options{Prefix: "test", TTL: time.Minute, PollInterval: time.Millisecond}
+	first := New(backend, options)
+	second := New(backend, options)
 	defer first.Close()
 	defer second.Close()
-	key := Key{TenantID: "tenant", UserID: "user", ProjectID: "project", Operation: "POST /create", Token: "token"}
+	key := idempotence.Key{
+		TenantID:  "tenant",
+		UserID:    "user",
+		ProjectID: "project",
+		Operation: "POST /create",
+		Token:     "token",
+	}
 	fingerprint := [32]byte{1}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
@@ -117,15 +125,15 @@ func TestRedisStoreDeduplicatesAcrossReplicas(t *testing.T) {
 	var group sync.WaitGroup
 	defer group.Wait()
 	defer closeIfOpen(release)
-	for _, store := range []*RedisStore{first, second} {
+	for _, store := range []*Store{first, second} {
 		for range 10 {
 			group.Go(func() {
-				response, err := store.Do(ctx, key, fingerprint, func() (Response, error) {
+				response, err := store.Do(ctx, key, fingerprint, func() (idempotence.Response, error) {
 					if executions.Add(1) == 1 {
 						close(entered)
 					}
 					<-release
-					return Response{
+					return idempotence.Response{
 						Status: http.StatusCreated,
 						Header: http.Header{"Location": {"/item/1"}},
 						Body:   []byte("created"),
@@ -142,12 +150,12 @@ func TestRedisStoreDeduplicatesAcrossReplicas(t *testing.T) {
 	}
 	awaitRedisSignal(t, ctx, entered)
 	awaitRedisSignal(t, ctx, backend.read)
-	never := func() (Response, error) {
+	never := func() (idempotence.Response, error) {
 		t.Error("conflicting duplicate executed")
-		return Response{}, nil
+		return idempotence.Response{}, nil
 	}
 	_, err := second.Do(ctx, key, [32]byte{2}, never)
-	if !errors.Is(err, ErrConflict) {
+	if !errors.Is(err, idempotence.ErrConflict) {
 		t.Fatalf("in-progress conflict: %v", err)
 	}
 	close(release)
@@ -156,12 +164,12 @@ func TestRedisStoreDeduplicatesAcrossReplicas(t *testing.T) {
 		t.Fatalf("executions = %d", executions.Load())
 	}
 	_, err = second.Do(ctx, key, [32]byte{2}, never)
-	if !errors.Is(err, ErrConflict) {
+	if !errors.Is(err, idempotence.ErrConflict) {
 		t.Fatalf("completed conflict: %v", err)
 	}
 	backend.advance(time.Minute)
-	response, err := second.Do(ctx, key, [32]byte{2}, func() (Response, error) {
-		return Response{Status: http.StatusAccepted}, nil
+	response, err := second.Do(ctx, key, [32]byte{2}, func() (idempotence.Response, error) {
+		return idempotence.Response{Status: http.StatusAccepted}, nil
 	})
 	if err != nil || response.Status != http.StatusAccepted {
 		t.Fatalf("retry after TTL: %+v, %v", response, err)
@@ -173,45 +181,129 @@ func TestRedisStoreReleasesUncachedResults(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		status int
-		body   string
 		err    error
-		panics bool
 	}{
 		{name: "error", err: failure},
 		{name: "HTTP failure", status: http.StatusBadRequest},
-		{name: "oversized body", status: http.StatusOK, body: "oversized"},
-		{name: "panic", panics: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			store := NewRedisStore(newFakeRedis(), RedisStoreOptions{MaxBodyBytes: 3})
+			store := New(newFakeRedis(), Options{MaxBodyBytes: 3})
 			defer store.Close()
-			key := Key{Token: "token"}
+			key := idempotence.Key{Token: "token"}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			func() {
-				if tc.panics {
-					defer func() {
-						if recover() != "execution panic" {
-							t.Error("execution panic did not propagate")
-						}
-					}()
-				}
-				response, err := store.Do(ctx, key, [32]byte{1}, func() (Response, error) {
-					cancel()
-					if tc.panics {
-						panic("execution panic")
-					}
-					return Response{Status: tc.status, Body: []byte(tc.body)}, tc.err
-				})
-				if err != tc.err || response.Status != tc.status || string(response.Body) != tc.body {
-					t.Fatalf("unexpected result: %+v, %v", response, err)
-				}
-			}()
-			response, err := store.Do(t.Context(), key, [32]byte{2}, func() (Response, error) {
-				return Response{Status: http.StatusCreated, Body: []byte("new")}, nil
+			response, err := store.Do(ctx, key, [32]byte{1}, func() (idempotence.Response, error) {
+				cancel()
+				return idempotence.Response{Status: tc.status}, tc.err
+			})
+			if err != tc.err || response.Status != tc.status {
+				t.Fatalf("unexpected result: %+v, %v", response, err)
+			}
+			response, err = store.Do(t.Context(), key, [32]byte{2}, func() (idempotence.Response, error) {
+				return idempotence.Response{Status: http.StatusCreated, Body: []byte("new")}, nil
 			})
 			if err != nil || response.Status != http.StatusCreated || string(response.Body) != "new" {
 				t.Fatalf("retry failed: %+v, %v", response, err)
+			}
+		})
+	}
+}
+
+func TestRedisStoreRetainsTerminalOutcomesForWaitersAndRetries(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		response idempotence.Response
+		panics   bool
+		want     error
+	}{
+		{
+			name:     "oversized body",
+			response: idempotence.Response{Status: http.StatusCreated, Body: []byte("oversized")},
+			want:     idempotence.ErrResponseNotReplayable,
+		},
+		{
+			name:     "uncaptured body",
+			response: idempotence.Response{Status: http.StatusCreated, NonReplayable: true},
+			want:     idempotence.ErrResponseNotReplayable,
+		},
+		{name: "panic", panics: true, want: idempotence.ErrExecutionFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := newFakeRedis()
+			options := Options{MaxBodyBytes: 3, TTL: time.Minute, PollInterval: time.Millisecond}
+			owner, waiter := New(backend, options), New(backend, options)
+			defer owner.Close()
+			defer waiter.Close()
+			key, fingerprint := idempotence.Key{Token: "token"}, [32]byte{1}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			ownerCtx, cancelOwner := context.WithCancel(ctx)
+			defer cancelOwner()
+			entered, release, ownerDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(ownerDone)
+				defer func() {
+					if recovered := recover(); (tc.panics && recovered != "execution panic") ||
+						(!tc.panics && recovered != nil) {
+						t.Errorf("unexpected panic: %v", recovered)
+					}
+				}()
+				response, err := owner.Do(
+					ownerCtx,
+					key,
+					fingerprint,
+					func() (idempotence.Response, error) {
+						close(entered)
+						<-release
+						cancelOwner()
+						if tc.panics {
+							panic("execution panic")
+						}
+						return tc.response, nil
+					},
+				)
+				if err != nil || response.Status != tc.response.Status ||
+					string(
+						response.Body,
+					) != string(
+						tc.response.Body,
+					) || response.NonReplayable != tc.response.NonReplayable {
+					t.Errorf("owner got %+v, %v", response, err)
+				}
+			}()
+			defer func() { closeIfOpen(release); <-ownerDone }()
+			awaitRedisSignal(t, ctx, entered)
+			never := func() (idempotence.Response, error) {
+				t.Error("terminal operation executed again")
+				return idempotence.Response{}, nil
+			}
+			waitErr := make(chan error, 1)
+			go func() {
+				_, err := waiter.Do(ctx, key, fingerprint, never)
+				waitErr <- err
+			}()
+			awaitRedisSignal(t, ctx, backend.read)
+			close(release)
+			awaitRedisSignal(t, ctx, ownerDone)
+			select {
+			case err := <-waitErr:
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("waiter got %v, want %v", err, tc.want)
+				}
+			case <-ctx.Done():
+				t.Fatal("waiter did not return after terminal outcome")
+			}
+			if _, err := waiter.Do(ctx, key, fingerprint, never); !errors.Is(err, tc.want) {
+				t.Fatalf("retry got %v, want %v", err, tc.want)
+			}
+			if _, err := waiter.Do(ctx, key, [32]byte{2}, never); !errors.Is(err, idempotence.ErrConflict) {
+				t.Fatalf("conflicting retry got %v", err)
+			}
+			backend.advance(options.TTL)
+			if _, err := waiter.Do(ctx, key, fingerprint, func() (idempotence.Response, error) {
+				return idempotence.Response{Status: http.StatusNoContent}, nil
+			}); err != nil {
+				t.Fatalf("claim after terminal TTL: %v", err)
 			}
 		})
 	}
@@ -221,11 +313,11 @@ func TestRedisStoreWaitCancellationAndClose(t *testing.T) {
 	for _, action := range []string{"cancel", "close"} {
 		t.Run(action, func(t *testing.T) {
 			backend := newFakeRedis()
-			owner := NewRedisStore(backend, RedisStoreOptions{})
+			owner := New(backend, Options{})
 			defer owner.Close()
-			waiter := NewRedisStore(backend, RedisStoreOptions{PollInterval: time.Hour})
+			waiter := New(backend, Options{PollInterval: time.Hour})
 			defer waiter.Close()
-			key := Key{Token: "token"}
+			key := idempotence.Key{Token: "token"}
 			ctx, stop := context.WithTimeout(t.Context(), 3*time.Second)
 			defer stop()
 			waitCtx, cancel := context.WithCancel(ctx)
@@ -235,19 +327,19 @@ func TestRedisStoreWaitCancellationAndClose(t *testing.T) {
 			entered := make(chan struct{})
 			ownerErr := make(chan error, 1)
 			go func() {
-				_, err := owner.Do(ctx, key, [32]byte{}, func() (Response, error) {
+				_, err := owner.Do(ctx, key, [32]byte{}, func() (idempotence.Response, error) {
 					close(entered)
 					<-release
-					return Response{Status: http.StatusOK}, nil
+					return idempotence.Response{Status: http.StatusOK}, nil
 				})
 				ownerErr <- err
 			}()
 			awaitRedisSignal(t, ctx, entered)
 			waitErr := make(chan error, 1)
 			go func() {
-				_, err := waiter.Do(waitCtx, key, [32]byte{}, func() (Response, error) {
+				_, err := waiter.Do(waitCtx, key, [32]byte{}, func() (idempotence.Response, error) {
 					t.Error("waiting duplicate executed")
-					return Response{}, nil
+					return idempotence.Response{}, nil
 				})
 				waitErr <- err
 			}()
@@ -257,7 +349,7 @@ func TestRedisStoreWaitCancellationAndClose(t *testing.T) {
 				cancel()
 			} else {
 				_ = waiter.Close()
-				want = ErrClosed
+				want = idempotence.ErrClosed
 			}
 			select {
 			case err := <-waitErr:
@@ -279,45 +371,45 @@ func TestRedisStoreExpiredOwnerCannotChangeNewClaim(t *testing.T) {
 	for _, status := range []int{http.StatusOK, http.StatusBadRequest} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			backend := newFakeRedis()
-			store := NewRedisStore(backend, RedisStoreOptions{LockTTL: time.Second})
+			store := New(backend, Options{LockTTL: time.Second})
 			defer store.Close()
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			key := Key{Token: "token"}
+			key := idempotence.Key{Token: "token"}
 			entered := make(chan struct{})
 			release := make(chan struct{})
 			defer closeIfOpen(release)
 			oldErr := make(chan error, 1)
 			go func() {
-				_, err := store.Do(ctx, key, [32]byte{1}, func() (Response, error) {
+				_, err := store.Do(ctx, key, [32]byte{1}, func() (idempotence.Response, error) {
 					close(entered)
 					<-release
-					return Response{Status: status}, nil
+					return idempotence.Response{Status: status}, nil
 				})
 				oldErr <- err
 			}()
 			awaitRedisSignal(t, ctx, entered)
 			backend.advance(time.Second)
-			response, err := store.Do(ctx, key, [32]byte{2}, func() (Response, error) {
+			response, err := store.Do(ctx, key, [32]byte{2}, func() (idempotence.Response, error) {
 				close(release)
 				if err := <-oldErr; err != nil {
 					t.Error(err)
 				}
-				_, err := store.Do(ctx, key, [32]byte{1}, func() (Response, error) {
+				_, err := store.Do(ctx, key, [32]byte{1}, func() (idempotence.Response, error) {
 					t.Error("old owner removed newer claim")
-					return Response{}, nil
+					return idempotence.Response{}, nil
 				})
-				if !errors.Is(err, ErrConflict) {
+				if !errors.Is(err, idempotence.ErrConflict) {
 					t.Errorf("new claim lost: %v", err)
 				}
-				return Response{Status: http.StatusCreated}, nil
+				return idempotence.Response{Status: http.StatusCreated}, nil
 			})
 			if err != nil || response.Status != http.StatusCreated {
 				t.Fatalf("new claim failed: %+v, %v", response, err)
 			}
-			replay, err := store.Do(ctx, key, [32]byte{2}, func() (Response, error) {
+			replay, err := store.Do(ctx, key, [32]byte{2}, func() (idempotence.Response, error) {
 				t.Error("new owner could not cache its result")
-				return Response{}, nil
+				return idempotence.Response{}, nil
 			})
 			if err != nil || replay.Status != http.StatusCreated {
 				t.Fatalf("new record lost: %+v, %v", replay, err)

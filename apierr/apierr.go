@@ -61,7 +61,7 @@ var (
 		"请求已过期",
 	) // Request has expired.
 	ErrorIdempotentParameterMismatch = NewError(
-		http.StatusForbidden,
+		http.StatusConflict,
 		"IdempotentParameterMismatch",
 		"幂等参数不匹配",
 	) // The request uses the same client token as a previous, but non-identical request.
@@ -170,7 +170,8 @@ func Normalize(err error, debug bool) *Error {
 	var e *Error
 	if errors.As(err, &e) && e != nil {
 		message := e.Message
-		if e.Status == http.StatusInternalServerError {
+		if (e.Status == 0 || e.Status >= http.StatusInternalServerError) &&
+			(e.cause != nil || err != e || e.Code == "InternalError") {
 			message = ErrorInternalError.Error()
 			if debug {
 				message = err.Error()

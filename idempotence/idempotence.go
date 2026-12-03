@@ -11,16 +11,17 @@ import (
 )
 
 var (
-	ErrConflict        = errors.New("idempotent request parameters differ")
-	ErrClosed          = errors.New("idempotence controller is closed")
-	ErrCapacity        = errors.New("idempotence controller is at capacity")
-	ErrExecutionFailed = errors.New("idempotent operation did not complete")
+	ErrConflict              = errors.New("idempotent request parameters differ")
+	ErrClosed                = errors.New("idempotence controller is closed")
+	ErrCapacity              = errors.New("idempotence controller is at capacity")
+	ErrExecutionFailed       = errors.New("idempotent operation did not complete")
+	ErrResponseNotReplayable = errors.New("idempotent response exceeds the replay size limit")
 )
 
-const (
-	defaultTTL          = 24 * time.Hour
-	defaultMaxBodyBytes = 1 << 20
-)
+const defaultTTL = 24 * time.Hour
+
+// DefaultMaxBodyBytes is the default response capture and replay limit.
+const DefaultMaxBodyBytes = 1 << 20
 
 // Key scopes a token to a verified tenant, user, project and operation.
 type Key struct {
@@ -37,15 +38,19 @@ type Store interface {
 	Close() error
 }
 
-// Response is the complete HTTP result of an operation.
+// Response is the HTTP result of an operation. NonReplayable marks a response
+// whose body could not be captured in full and must never be replayed.
 type Response struct {
-	Status int
-	Header http.Header
-	Body   []byte
+	Status        int
+	Header        http.Header
+	Body          []byte
+	NonReplayable bool `json:",omitempty"`
 }
 
 func (r Response) clone() Response {
-	return Response{Status: r.Status, Header: r.Header.Clone(), Body: append([]byte(nil), r.Body...)}
+	r.Header = r.Header.Clone()
+	r.Body = append([]byte(nil), r.Body...)
+	return r
 }
 
 type entry struct {
@@ -57,8 +62,7 @@ type entry struct {
 	expires     time.Time
 }
 
-// Options configures a Controller. Nonpositive TTL and MaxEntries use defaults.
-// A nonpositive MaxBodyBytes leaves the cached body size unlimited.
+// Options configures a Controller. Nonpositive values use the defaults.
 type Options struct {
 	TTL          time.Duration
 	MaxEntries   int
@@ -66,12 +70,13 @@ type Options struct {
 }
 
 // Controller owns a bounded process-local cache. Completed results expire
-// after TTL and may be evicted in completion order to make room for new claims.
-// In-progress operations retain their entries until they finish.
+// after TTL. Replayable results may be evicted in completion order to make
+// room for new claims. Terminal errors retain their entries until TTL expires.
 type Controller struct {
 	mu           sync.Mutex
 	entries      map[Key]*entry
 	completed    list.List
+	terminal     list.List
 	ttl          time.Duration
 	maxEntries   int
 	maxBodyBytes int
@@ -82,7 +87,7 @@ var _ Store = (*Controller)(nil)
 
 // New constructs a process-local controller. Nonpositive ttl defaults to 24 hours.
 func New(ttl time.Duration) *Controller {
-	return NewWithOptions(Options{TTL: ttl, MaxEntries: 10000, MaxBodyBytes: defaultMaxBodyBytes})
+	return NewWithOptions(Options{TTL: ttl})
 }
 
 // NewWithOptions constructs a process-local controller with the given limits.
@@ -93,6 +98,9 @@ func NewWithOptions(opts Options) *Controller {
 	if opts.MaxEntries <= 0 {
 		opts.MaxEntries = 10000
 	}
+	if opts.MaxBodyBytes <= 0 {
+		opts.MaxBodyBytes = DefaultMaxBodyBytes
+	}
 	return &Controller{
 		entries:      make(map[Key]*entry),
 		ttl:          opts.TTL,
@@ -101,6 +109,9 @@ func NewWithOptions(opts Options) *Controller {
 		closed:       make(chan struct{}),
 	}
 }
+
+// MaxBodyBytes is the response capture limit to use with this controller.
+func (c *Controller) MaxBodyBytes() int { return c.maxBodyBytes }
 
 // Do atomically claims an operation. Matching duplicates wait for its result;
 // conflicting duplicates fail without running execute. Failed results (errors or
@@ -124,10 +135,8 @@ func (c *Controller) Do(
 	default:
 	}
 	now := time.Now()
-	for oldest := c.completed.Front(); oldest != nil &&
-		!now.Before(oldest.Value.(*entry).expires); oldest = c.completed.Front() {
-		delete(c.entries, c.completed.Remove(oldest).(*entry).key)
-	}
+	c.expire(&c.completed, now)
+	c.expire(&c.terminal, now)
 	if e, exists := c.entries[key]; exists {
 		c.mu.Unlock()
 		if e.fingerprint != fingerprint {
@@ -161,11 +170,24 @@ func (c *Controller) Do(
 		}
 	}()
 	response, err := execute()
-	cache := err == nil && response.Status < http.StatusBadRequest &&
-		(c.maxBodyBytes <= 0 || len(response.Body) <= c.maxBodyBytes)
-	c.complete(e, response, err, cache)
+	cache := err == nil && response.Status < http.StatusBadRequest
+	storedResponse, storedErr := response, err
+	if response.NonReplayable || len(response.Body) > c.maxBodyBytes {
+		storedResponse = Response{}
+		if storedErr == nil {
+			storedErr = ErrResponseNotReplayable
+		}
+	}
+	c.complete(e, storedResponse, storedErr, cache)
 	completed = true
 	return response, err
+}
+
+func (c *Controller) expire(entries *list.List, now time.Time) {
+	for oldest := entries.Front(); oldest != nil &&
+		!now.Before(oldest.Value.(*entry).expires); oldest = entries.Front() {
+		delete(c.entries, entries.Remove(oldest).(*entry).key)
+	}
 }
 
 func (c *Controller) complete(e *entry, response Response, err error, cache bool) {
@@ -182,6 +204,10 @@ func (c *Controller) complete(e *entry, response Response, err error, cache bool
 		return
 	}
 	e.expires = time.Now().Add(c.ttl)
+	if err != nil {
+		c.terminal.PushBack(e)
+		return
+	}
 	c.completed.PushBack(e)
 }
 
@@ -197,6 +223,7 @@ func (c *Controller) Close() error {
 		close(c.closed)
 		clear(c.entries)
 		c.completed.Init()
+		c.terminal.Init()
 		return nil
 	}
 }

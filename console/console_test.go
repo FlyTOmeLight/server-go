@@ -3,14 +3,23 @@ package console
 import (
 	"bufio"
 	"compress/gzip"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
-	"errors"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,31 +33,24 @@ import (
 )
 
 func TestConsoleProxyCapturesTargetAndAppCode(t *testing.T) {
-	config := &conf.HTTPServerConfig{Listen: "first.example:8080"}
-	proxy := NewConsoleProxy(config, 731)
-	config.Listen = "second.example:8081"
-	req := httptest.NewRequest(http.MethodPost, "http://frontend/example/api/v1/Create", strings.NewReader(`{}`))
-	proxy.Director(req)
-	if req.URL.Host != "first.example:8080" || req.URL.Path != "/example/internal/v1/Create" ||
-		req.Method != http.MethodPost {
-		t.Fatalf("incorrect proxy target: %s %s", req.Method, req.URL)
+	engine := gin.New()
+	engine.POST("/example/api/*any", Reverse(&conf.HTTPServerConfig{Listen: ":0"}, 731, engine))
+	engine.POST("/example/internal/v1/Create", func(c *core.Context) {
+		if c.Request.RemoteAddr != "203.0.113.17:1234" ||
+			c.Request.RequestURI != "/example/internal/v1/Create?tag=a" {
+			t.Errorf("request metadata: remote=%s uri=%s", c.Request.RemoteAddr, c.Request.RequestURI)
+		}
+		c.String(http.StatusInternalServerError, "not json")
+	})
+	req := httptest.NewRequest(http.MethodPost, "/example/api/v1/Create?tag=a", strings.NewReader("{}"))
+	req.RemoteAddr = "203.0.113.17:1234"
+	recorder := httptest.NewRecorder()
+	engine.ServeHTTP(recorder, req)
+	if req.URL.Path != "/example/api/v1/Create" {
+		t.Fatalf("original request path was changed: %s", req.URL.Path)
 	}
-	resp := &http.Response{
-		StatusCode: http.StatusInternalServerError,
-		Header:     http.Header{},
-		Request:    req,
-		Body:       io.NopCloser(strings.NewReader("not json")),
-	}
-	if err := proxy.ModifyResponse(resp); err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"statusCode":731500`) {
-		t.Fatalf("missing explicit app code: status=%d body=%s", resp.StatusCode, body)
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"statusCode":731500`) {
+		t.Fatalf("missing explicit app code: status=%d body=%s", recorder.Code, recorder.Body)
 	}
 }
 
@@ -86,7 +88,10 @@ func TestConsoleProxyWrapsUpstreamResponses(t *testing.T) {
 		{name: "gzip JSON", status: http.StatusOK, body: `{"ok":true}`, gzip: true, code: "Success"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			engine := gin.New()
+			engine.GET("/example/api/*any", Reverse(nil, 731, engine))
+			engine.GET("/example/internal/resource", func(c *core.Context) {
+				w, r := c.Writer, c.Request
 				if r.Header.Get("Accept-Encoding") != "" || r.Header.Get("If-Modified-Since") != "" {
 					t.Errorf("proxy forwarded compression or conditional request headers")
 				}
@@ -109,17 +114,12 @@ func TestConsoleProxyWrapsUpstreamResponses(t *testing.T) {
 				} else if _, err := io.WriteString(w, test.body); err != nil {
 					t.Error(err)
 				}
-			}))
-			defer backend.Close()
-			proxy := NewConsoleProxy(
-				&conf.HTTPServerConfig{Listen: strings.TrimPrefix(backend.URL, "http://")},
-				731,
-			)
+			})
 			req := httptest.NewRequest(http.MethodGet, "/example/api/resource", nil)
 			req.Header.Set("Accept-Encoding", "gzip")
 			req.Header.Set("If-Modified-Since", time.Now().UTC().Format(http.TimeFormat))
 			recorder := httptest.NewRecorder()
-			proxy.ServeHTTP(recorder, req)
+			engine.ServeHTTP(recorder, req)
 			if recorder.Code != http.StatusOK ||
 				recorder.Header().Get("Content-Type") != "application/json; charset=utf-8" ||
 				recorder.Header().Get("Content-Encoding") != "" ||
@@ -156,18 +156,18 @@ func TestConsoleProxyWrapsUpstreamResponses(t *testing.T) {
 }
 
 func TestRegisterConsoleAPIForwardsMethods(t *testing.T) {
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := json.NewEncoder(w).Encode(r.Method + " " + r.URL.RequestURI()); err != nil {
-			t.Error(err)
-		}
-	}))
-	defer backend.Close()
 	engine := gin.New()
+	for _, name := range []string{"example", "other"} {
+		engine.Any("/"+name+"/internal/*any", func(c *core.Context) {
+			r := c.Request
+			c.JSON(http.StatusOK, r.Method+" "+r.URL.RequestURI())
+		})
+	}
 	names := []string{"other", "spare capacity"}
 	RegisterConsoleAPI(engine, &conf.Config{
 		AppName: "example",
 		HTTPServer: conf.HTTPServerConfig{
-			Listen: strings.TrimPrefix(backend.URL, "http://"), ConsoleProxyNames: names[:1],
+			Listen: ":0", ConsoleProxyNames: names[:1],
 		},
 	})
 	if names[1] != "spare capacity" {
@@ -195,52 +195,50 @@ func TestRegisterConsoleAPIForwardsMethods(t *testing.T) {
 	}
 }
 
-func TestConsoleProxyStreamsSSEPastWriteDeadline(t *testing.T) {
-	nextEvent := make(chan struct{})
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-		_, _ = io.WriteString(w, "data: first\n\n")
-		w.(http.Flusher).Flush()
-		select {
-		case <-nextEvent:
-			_, _ = io.WriteString(w, "data: second\n\n")
-			w.(http.Flusher).Flush()
-		case <-r.Context().Done():
-		}
-	}))
-	defer backend.Close()
-	engine := gin.New()
-	engine.GET("/example/api/*any", Reverse(&conf.HTTPServerConfig{
-		Listen: strings.TrimPrefix(backend.URL, "http://"),
-	}, 731, engine))
-	frontend := httptest.NewUnstartedServer(engine)
-	frontend.Config.WriteTimeout = 500 * time.Millisecond
-	frontend.Start()
-	defer frontend.Close()
-	client := frontend.Client()
-	client.Timeout = 5 * time.Second
-	req, err := http.NewRequest(http.MethodGet, frontend.URL+"/example/api/events", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Accept", "application/json, TEXT/EVENT-STREAM")
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/event-stream; charset=utf-8" {
-		t.Fatalf("unexpected SSE response: %d %v", resp.StatusCode, resp.Header)
-	}
-	reader := bufio.NewReader(resp.Body)
-	for _, expected := range []string{"data: first\n", "\n", "data: second\n", "\n"} {
-		if expected == "data: second\n" {
-			<-time.After(frontend.Config.WriteTimeout)
-			close(nextEvent)
-		}
-		if got, err := reader.ReadString('\n'); err != nil || got != expected {
-			t.Fatalf("stream line = %q, %v, want %q", got, err, expected)
-		}
+func TestConsoleProxyStreamsBeforeHandlerReturns(t *testing.T) {
+	for _, contentType := range []string{"text/event-stream; charset=utf-8", "application/octet-stream"} {
+		t.Run(contentType, func(t *testing.T) {
+			nextChunk := make(chan struct{})
+			engine := gin.New()
+			engine.GET("/example/api/*any", Reverse(nil, 731, engine))
+			engine.GET("/example/internal/events", func(c *core.Context) {
+				c.Header("Content-Type", contentType)
+				c.Status(http.StatusAccepted)
+				_, _ = c.Writer.WriteString("first\n")
+				c.Writer.Flush()
+				select {
+				case <-nextChunk:
+					_, _ = c.Writer.WriteString("second\n")
+					c.Writer.Flush()
+				case <-c.Request.Context().Done():
+				}
+			})
+			frontend := httptest.NewUnstartedServer(engine)
+			frontend.Config.WriteTimeout = 500 * time.Millisecond
+			frontend.Start()
+			defer frontend.Close()
+			client := frontend.Client()
+			client.Timeout = 5 * time.Second
+			resp, err := client.Get(frontend.URL + "/example/api/events")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusAccepted || resp.Header.Get("Content-Type") != contentType {
+				t.Fatalf("unexpected stream response: %d %v", resp.StatusCode, resp.Header)
+			}
+			reader := bufio.NewReader(resp.Body)
+			if got, err := reader.ReadString(10); err != nil || got != "first\n" {
+				t.Fatalf("first chunk = %q, %v", got, err)
+			}
+			if strings.HasPrefix(contentType, "text/event-stream") {
+				time.Sleep(frontend.Config.WriteTimeout + 10*time.Millisecond)
+			}
+			close(nextChunk)
+			if got, err := reader.ReadString(10); err != nil || got != "second\n" {
+				t.Fatalf("second chunk = %q, %v", got, err)
+			}
+		})
 	}
 }
 
@@ -282,13 +280,21 @@ func TestConsoleProxyLogsExcludeCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer log.Close()
-	proxy := NewConsoleProxy(&conf.HTTPServerConfig{Listen: "example.test"}, 731)
-	req := httptest.NewRequest(http.MethodGet, "/example/api/resource", nil)
+	engine := gin.New()
+	engine.GET("/example/api/*any", Reverse(nil, 731, engine))
+	engine.GET("/example/internal/resource", func(c *core.Context) {
+		c.Header("Content-Encoding", "gzip")
+		c.String(http.StatusOK, "invalid gzip")
+	})
+	req := httptest.NewRequest(http.MethodGet, "/example/api/resource?token=secret-query", nil)
 	req = req.WithContext(logger.WithContext(req.Context(), log))
 	req.Header.Set("Authorization", "Bearer secret-token")
 	req.Header.Set("Cookie", "key=secret-cookie")
-	proxy.Director(req)
-	proxy.ErrorHandler(httptest.NewRecorder(), req, errors.New("upstream failure"))
+	recorder := httptest.NewRecorder()
+	engine.ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusBadGateway {
+		t.Fatalf("invalid gzip returned status %d", recorder.Code)
+	}
 	log.Close()
 	contents, err := os.ReadFile(path)
 	if err != nil {
@@ -299,9 +305,184 @@ func TestConsoleProxyLogsExcludeCredentials(t *testing.T) {
 			t.Errorf("proxy log missing %q", expected)
 		}
 	}
-	for _, secret := range []string{"Authorization", "secret-token", "Cookie", "secret-cookie"} {
+	for _, secret := range []string{"Authorization", "secret-token", "Cookie", "secret-cookie", "secret-query"} {
 		if strings.Contains(string(contents), secret) {
 			t.Errorf("proxy log contains credential data: %q", secret)
 		}
+	}
+}
+
+func TestConsoleRejectsOversizedResponses(t *testing.T) {
+	for _, compressed := range []bool{false, true} {
+		name := "JSON"
+		if compressed {
+			name = "gzip expansion"
+		}
+		t.Run(name, func(t *testing.T) {
+			engine := gin.New()
+			engine.GET("/example/api/*any", Reverse(nil, 731, engine))
+			engine.GET("/example/internal/resource", func(c *core.Context) {
+				c.Header("Content-Type", "application/json")
+				var writer io.Writer = c.Writer
+				if compressed {
+					c.Header("Content-Encoding", "gzip")
+					gz := gzip.NewWriter(writer)
+					defer gz.Close()
+					writer = gz
+				}
+				_, _ = io.WriteString(writer, `"`)
+				chunk := strings.Repeat("a", 32<<10)
+				for range maxConsoleResponseBytes / len(chunk) {
+					if _, err := io.WriteString(writer, chunk); err != nil {
+						return
+					}
+				}
+				_, _ = io.WriteString(writer, `"`)
+			})
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/example/api/resource", nil))
+			if recorder.Code != http.StatusBadGateway || recorder.Body.Len() != 0 {
+				t.Fatalf("oversized %s: HTTP %d, %d bytes", name, recorder.Code, recorder.Body.Len())
+			}
+		})
+	}
+}
+
+func TestConsoleDispatchPreservesTLS(t *testing.T) {
+	for _, mutual := range []bool{false, true} {
+		name := "TLS"
+		if mutual {
+			name = "mTLS"
+		}
+		t.Run(name, func(t *testing.T) {
+			engine := gin.New()
+			RegisterConsoleAPI(engine, &conf.Config{
+				AppName: "example", HTTPServer: conf.HTTPServerConfig{Listen: ":0"},
+			})
+			engine.GET("/example/internal/resource", func(c *core.Context) {
+				state := c.Request.TLS
+				if state == nil || !state.HandshakeComplete {
+					t.Error("inner route received no TLS connection state")
+					c.Status(http.StatusInternalServerError)
+					return
+				}
+				if mutual &&
+					(len(state.VerifiedChains) == 0 || state.PeerCertificates[0].Subject.CommonName != "console-client") {
+					t.Error("inner route received no verified client certificate")
+				}
+				c.JSON(http.StatusOK, "secure")
+			})
+			server := httptest.NewUnstartedServer(engine)
+			var certificate tls.Certificate
+			if mutual {
+				var roots *x509.CertPool
+				certificate, roots = makeConsoleClientCertificate(t)
+				server.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots}
+			}
+			server.StartTLS()
+			defer server.Close()
+			client := server.Client()
+			client.Timeout = 3 * time.Second
+			if mutual {
+				client.Transport.(*http.Transport).TLSClientConfig.Certificates = []tls.Certificate{
+					certificate,
+				}
+			}
+			assertConsoleData(t, client, server.URL+"/example/api/resource", "secure")
+		})
+	}
+}
+
+func makeConsoleClientCertificate(t *testing.T) (tls.Certificate, *x509.CertPool) {
+	t.Helper()
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "console-client"},
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, publicKey, privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: privateKey, Leaf: leaf}, roots
+}
+
+func TestConsoleReloadsUseOnlyClientConnection(t *testing.T) {
+	var router atomic.Pointer[core.Engine]
+	var connections atomic.Int64
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		router.Load().ServeHTTP(w, r)
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	manager, err := conf.NewManagerFromConfig(&conf.Config{
+		AppName: "example", AppCode: 731, RunMode: conf.RunModeTest,
+		HTTPServer: conf.HTTPServerConfig{Listen: server.Listener.Addr().String()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close(t.Context())
+	unsubscribe, err := manager.Bind(func(_, next *conf.Config, _ []string) (func(), error) {
+		engine := gin.New()
+		RegisterConsoleAPI(engine, next)
+		engine.GET("/example/internal/resource", func(c *core.Context) {
+			c.JSON(http.StatusOK, next.HTTPServer.ConsoleProxyNames)
+		})
+		return func() { router.Store(engine) }, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsubscribe()
+	server.Start()
+	defer server.Close()
+	client := server.Client()
+	client.Timeout = 3 * time.Second
+	for revision := range 40 {
+		next := manager.Snapshot()
+		name := "revision-" + strconv.Itoa(revision)
+		next.HTTPServer.ConsoleProxyNames = []string{name}
+		if err := manager.Update(next); err != nil {
+			t.Fatal(err)
+		}
+		assertConsoleData(t, client, server.URL+"/example/api/resource", []any{name})
+	}
+	if got := connections.Load(); got != 1 {
+		t.Fatalf("%d connections after reloads, want one client connection", got)
+	}
+}
+
+func assertConsoleData(t *testing.T, client *http.Client, url string, want any) {
+	t.Helper()
+	resp, err := client.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response Response
+	if err := json.Unmarshal(body, &response); err != nil {
+		t.Fatalf("decode status %d response %q: %v", resp.StatusCode, body, err)
+	}
+	if resp.StatusCode != http.StatusOK || !reflect.DeepEqual(response.Data, want) {
+		t.Fatalf("got HTTP %d %s, want data %v", resp.StatusCode, body, want)
 	}
 }

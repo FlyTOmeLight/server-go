@@ -115,6 +115,7 @@ func (h *HTTPHost) newRouter(config *conf.Config, trustedProxies []string) (*cor
 	}
 	engine.HandleMethodNotAllowed = true
 	engine.ContextWithFallback = true
+	engine.Use(middleware.MultipartCleanup())
 	engine.Use(func(c *core.Context) {
 		c.Request = c.Request.WithContext(logger.WithContext(c.Request.Context(), h.log))
 		c.Set("server.AppCode", config.AppCode)

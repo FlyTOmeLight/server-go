@@ -29,8 +29,9 @@ type rateLimitEntry struct {
 	limiter *rate.Limiter
 }
 
-// RateLimit rejects requests that exceed their key's rate or require a new
-// bucket while all slots are active. A nonpositive rate disables the limiter.
+// RateLimit rejects requests that exceed their key's rate. When all slots are
+// occupied, a new key evicts the least recently used bucket. A nonpositive
+// rate disables the limiter.
 func RateLimit(cfg RateLimitConfig) core.HandlerFunc {
 	if !(cfg.RequestsPerSecond > 0) {
 		return func(c *core.Context) { c.Next() }
@@ -63,7 +64,7 @@ func RateLimit(cfg RateLimitConfig) core.HandlerFunc {
 		element := entries[key]
 		if element == nil {
 			if len(entries) == cfg.MaxKeys {
-				return false
+				delete(entries, recent.Remove(recent.Front()).(*rateLimitEntry).key)
 			}
 			element = recent.PushBack(&rateLimitEntry{
 				key: key, limiter: rate.NewLimiter(rate.Limit(cfg.RequestsPerSecond), cfg.Burst),

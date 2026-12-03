@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -101,6 +103,63 @@ func TestReadinessReturnsAtDeadlineWhileCheckIsBlocked(t *testing.T) {
 		t.Fatal("check returned before its release")
 	default:
 	}
+}
+
+func TestReadinessWithoutChecks(t *testing.T) {
+	engine := gin.New()
+	engine.GET("/readyz", ReadinessWithChecks(func() bool { return true }, nil))
+	response := httptest.NewRecorder()
+	engine.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	assertReadiness(t, response, http.StatusOK, "ok", map[string]string{})
+}
+
+func TestReadinessSharesConcurrentProbesDespiteFirstCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		release := make(chan struct{})
+		engine := gin.New()
+		engine.GET("/readyz", Readiness(func() bool { return true }, map[string]HealthCheck{
+			"db": func(ctx context.Context) error {
+				calls.Add(1)
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-release:
+					return nil
+				}
+			},
+		}))
+		serve := func(ctx context.Context, response *httptest.ResponseRecorder) {
+			engine.ServeHTTP(response, httptest.NewRequestWithContext(ctx, http.MethodGet, "/readyz", nil))
+		}
+
+		leader, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		first := httptest.NewRecorder()
+		go serve(leader, first)
+		synctest.Wait()
+		var followers [99]*httptest.ResponseRecorder
+		for i := range followers {
+			followers[i] = httptest.NewRecorder()
+			go serve(t.Context(), followers[i])
+		}
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		assertReadiness(t, first, http.StatusServiceUnavailable, "unavailable", map[string]string{})
+		close(release)
+		synctest.Wait()
+		for _, follower := range followers {
+			assertReadiness(t, follower, http.StatusOK, "ok", map[string]string{"db": "ok"})
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("100 concurrent probes ran %d checks, want 1", got)
+		}
+		serve(t.Context(), httptest.NewRecorder())
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("a later probe ran %d total checks, want 2", got)
+		}
+	})
 }
 
 func assertReadiness(

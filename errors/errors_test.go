@@ -193,6 +193,16 @@ func TestErrorCompletionPolicies(t *testing.T) {
 				config.HTTPServer.AllowAPIPathNoHandlerAPIError = []string{"/example/api/create"}
 			}
 			engine := gin.New()
+			engine.Use(func(c *gin.Context) {
+				c.Next()
+				want := http.StatusUnprocessableEntity
+				if test.written {
+					want = http.StatusOK
+				}
+				if c.Writer.Status() != want {
+					t.Errorf("logical status = %d, want %d", c.Writer.Status(), want)
+				}
+			})
 			engine.Use(ErrorHandler(config))
 			engine.GET(test.path, func(c *gin.Context) {
 				if test.statusOnly {
