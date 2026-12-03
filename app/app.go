@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	server "github.com/FlyTOmeLight/server-go"
@@ -20,17 +21,21 @@ type Options struct {
 	LogConfig    *logger.Config
 	Setup        host.Setup
 	InitTimeout  time.Duration // Assembly and service startup share this budget. Zero uses 15 seconds.
-	CloseTimeout time.Duration // Zero uses 5 seconds per cleanup operation.
+	CloseTimeout time.Duration // Bounds HTTP draining and individual cleanup attempts. Zero uses 5 seconds.
 }
 
 // Runtime is available during assembly. Run owns Config, Log, initialized modules
-// and added services. Assembly must not start tasks using its initialization context.
+// and added services. Register modules and services synchronously during build.
+// Assembly must not start tasks using its initialization context.
 type Runtime struct {
 	Config   *conf.Manager
 	Log      *logger.Logger
 	services []host.Service
 	cleanup  []cleanupOperation
+	frozen   atomic.Bool
 }
+
+var errRuntimeFrozen = errors.New("application build has finished: runtime is frozen")
 
 type cleanupOperation struct {
 	release func(context.Context) error
@@ -40,6 +45,9 @@ type cleanupOperation struct {
 // Initialize transfers module ownership to Run, including failed rollback cleanup.
 // Modules are initialized in order and closed in reverse order.
 func (r *Runtime) Initialize(ctx context.Context, modules ...server.Module) error {
+	if r.frozen.Load() {
+		return errRuntimeFrozen
+	}
 	b := server.NewBootstrap(modules...)
 	r.cleanup = append(r.cleanup, cleanupOperation{release: b.Close})
 	return b.Initialize(ctx)
@@ -49,6 +57,9 @@ func (r *Runtime) Initialize(ctx context.Context, modules ...server.Module) erro
 // assembly, route registration or startup fails. Failed stops can be retried;
 // dependencies remain open until stopping succeeds.
 func (r *Runtime) AddService(service host.Service) error {
+	if r.frozen.Load() {
+		return errRuntimeFrozen
+	}
 	if service == nil {
 		return errors.New("service is nil")
 	}
@@ -76,6 +87,12 @@ func Run[T any](ctx context.Context, options Options, build func(context.Context
 	if build == nil {
 		return errors.New("application build function is nil")
 	}
+	if options.InitTimeout < 0 {
+		return errors.New("InitTimeout must be non-negative")
+	}
+	if options.CloseTimeout < 0 {
+		return errors.New("CloseTimeout must be non-negative")
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -83,7 +100,7 @@ func Run[T any](ctx context.Context, options Options, build func(context.Context
 		options.InitTimeout = 15 * time.Second
 	}
 	if options.CloseTimeout == 0 {
-		options.CloseTimeout = 5 * time.Second
+		options.CloseTimeout = lifecycle.DefaultCloseTimeout
 	}
 	if options.LogConfig == nil {
 		options.LogConfig = &logger.Config{Level: "info", Outputs: []logger.Output{{Type: "console"}}}
@@ -103,9 +120,11 @@ func Run[T any](ctx context.Context, options Options, build func(context.Context
 	}
 	defer func() {
 		result = errors.Join(result, stopWatching())
+		stopCtx, cancelStop := context.WithTimeout(context.WithoutCancel(ctx), options.CloseTimeout)
+		defer cancelStop()
 		for _, v := range slices.Backward(r.cleanup) {
 			if v.service {
-				err, stopped := lifecycle.Stop(ctx, options.CloseTimeout, v.release)
+				err, stopped := lifecycle.Stop(stopCtx, options.CloseTimeout, v.release)
 				result = errors.Join(result, err)
 				if !stopped {
 					_ = log.Sync()
@@ -130,6 +149,7 @@ func Run[T any](ctx context.Context, options Options, build func(context.Context
 	initCtx, cancelInit := context.WithTimeout(runCtx, options.InitTimeout)
 	startupDeadline, _ := initCtx.Deadline()
 	err = build(initCtx, r, &config)
+	r.frozen.Store(true)
 	if err == nil {
 		err = initCtx.Err()
 	}
@@ -140,7 +160,9 @@ func Run[T any](ctx context.Context, options Options, build func(context.Context
 	if err := runCtx.Err(); err != nil {
 		return err
 	}
-	h, err := host.NewHTTPHost(r.Config, log, options.Setup, r.services...)
+	h, err := host.NewHTTPHostWithOptions(
+		r.Config, log, options.Setup, host.HTTPHostOptions{CloseTimeout: options.CloseTimeout}, r.services...,
+	)
 	if err != nil {
 		return err
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -108,4 +109,53 @@ func TestCancelledInitializationUsesBoundedRollbackContext(t *testing.T) {
 	if err := bootstrap.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestRollbackReservesTimeForRemainingModules(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var events []string
+		fast := &lifecycleModule{name: "fast", events: &events, onClose: func(ctx context.Context) error {
+			deadline, ok := ctx.Deadline()
+			if !ok || ctx.Err() != nil || time.Until(deadline) <= 0 {
+				t.Fatalf(
+					"last module received no cleanup time: deadline=%v err=%v",
+					deadline,
+					ctx.Err(),
+				)
+			}
+			return nil
+		}}
+		waitForDeadline := func(ctx context.Context) error {
+			if err := ctx.Err(); err != nil {
+				t.Fatalf("slow module started with expired context: %v", err)
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		first := &lifecycleModule{name: "first", events: &events, onClose: waitForDeadline}
+		second := &lifecycleModule{name: "second", events: &events, onClose: waitForDeadline}
+		failure := errors.New("initialize failed")
+		bootstrap := NewBootstrap(fast, second, first, &lifecycleModule{
+			name: "failure", events: &events, initErr: failure,
+		})
+		start := time.Now()
+		err := bootstrap.Initialize(context.Background())
+		if !errors.Is(err, failure) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("rollback errors lost: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed <= 0 || elapsed > 5*time.Second {
+			t.Fatalf("rollback elapsed = %v, want at most 5s", elapsed)
+		}
+		first.onClose, second.onClose = nil, nil
+		if err := bootstrap.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{
+			"init:fast", "init:second", "init:first", "init:failure",
+			"close:first", "close:second", "close:fast", "close:first", "close:second",
+		}
+		if !reflect.DeepEqual(events, want) {
+			t.Fatalf("events=%v; want %v", events, want)
+		}
+	})
 }

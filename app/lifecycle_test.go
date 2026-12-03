@@ -3,7 +3,10 @@ package app
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -29,6 +32,117 @@ type lifecycleModule struct{ closed atomic.Bool }
 func (m *lifecycleModule) Initialize(context.Context) error { return nil }
 
 func (m *lifecycleModule) Close(context.Context) error { m.closed.Store(true); return nil }
+
+func TestRunCloseTimeoutBoundsHTTPDrainAndServiceStop(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	options := testOptions(t)
+	config, err := os.ReadFile(options.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config = []byte(strings.Replace(string(config), "127.0.0.1:0", address, 1))
+	if err := os.WriteFile(options.ConfigPath, config, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const timeout = 250 * time.Millisecond
+	options.CloseTimeout = timeout
+	entered := make(chan struct{})
+	drained := make(chan time.Time, 1)
+	options.Setup = func(engine *core.Engine, _ *conf.Config) error {
+		engine.GET("/in-flight", func(c *core.Context) {
+			close(entered)
+			<-c.Request.Context().Done()
+			drained <- time.Now()
+		})
+		return nil
+	}
+	stopBudget := make(chan time.Duration, 1)
+	var stops int
+	service := &lifecycleService{
+		start: func(context.Context) error { return nil },
+		stop: func(ctx context.Context) error {
+			stops++
+			if stops > 1 {
+				return nil
+			}
+			deadline, _ := ctx.Deadline()
+			stopBudget <- time.Until(deadline)
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	}
+	testCtx, stopTest := context.WithTimeout(context.Background(), 3*time.Second)
+	defer stopTest()
+	ctx, cancel := context.WithCancel(testCtx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, options, func(_ context.Context, runtime *Runtime, _ *struct{}) error {
+			return runtime.AddService(service)
+		})
+	}()
+	var conn net.Conn
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for conn == nil {
+		conn, err = (&net.Dialer{}).DialContext(testCtx, "tcp", address)
+		if err == nil {
+			break
+		}
+		select {
+		case runErr := <-done:
+			t.Fatalf("Run exited before serving: %v", runErr)
+		case <-testCtx.Done():
+			t.Fatalf("connect to HTTP host: %v", err)
+		case <-ticker.C:
+		}
+	}
+	defer conn.Close()
+	if _, err := io.WriteString(conn, "GET /in-flight HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-testCtx.Done():
+		t.Fatal("request did not enter")
+	}
+	start := time.Now()
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Run returned %v, want shutdown deadline", err)
+		}
+		if elapsed := time.Since(start); elapsed > 3*timeout {
+			t.Fatalf("shutdown elapsed = %v, want at most %v", elapsed, 3*timeout)
+		}
+	case <-testCtx.Done():
+		t.Fatal("shutdown exceeded the configured budgets")
+	}
+	select {
+	case end := <-drained:
+		if elapsed := end.Sub(start); elapsed < timeout || elapsed > 2*timeout {
+			t.Fatalf("HTTP drain elapsed = %v, want about %v", elapsed, timeout)
+		}
+	default:
+		t.Fatal("shutdown did not cancel the in-flight request")
+	}
+	select {
+	case budget := <-stopBudget:
+		if budget < timeout-50*time.Millisecond || budget > timeout {
+			t.Fatalf("service stop budget = %v, want about %v", budget, timeout)
+		}
+	default:
+		t.Fatal("shutdown did not stop the service")
+	}
+}
 
 func TestRunJoinsWorkerAfterStopDeadlineBeforeClosingDependency(t *testing.T) {
 	options := testOptions(t)

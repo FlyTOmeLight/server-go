@@ -43,14 +43,22 @@ var ErrRestartRequired = errors.New("configuration change requires process resta
 // Setup installs optional HTTP integrations before business routes are registered.
 type Setup func(*core.Engine, *conf.Config) error
 
+// HTTPHostOptions configures the host lifecycle.
+type HTTPHostOptions struct {
+	// CloseTimeout limits HTTP draining and each service stop attempt. The host
+	// shares two such intervals across draining and stopping after PreStopDelay
+	// and the shutdown hook. Zero uses 5 seconds.
+	CloseTimeout time.Duration
+}
+
 type HTTPHost struct {
 	manager      *conf.Manager
 	log          *logger.Logger
 	setup        Setup
 	services     []Service
+	closeTimeout time.Duration
 	mu           sync.Mutex
 	config       *conf.Config
-	server       *http.Server
 	address      string
 	adminAddress string
 	running      bool
@@ -69,10 +77,30 @@ type HTTPHost struct {
 
 // NewHTTPHost borrows an application manager and logger. The caller owns their cleanup.
 func NewHTTPHost(manager *conf.Manager, log *logger.Logger, setup Setup, services ...Service) (*HTTPHost, error) {
+	return NewHTTPHostWithOptions(manager, log, setup, HTTPHostOptions{}, services...)
+}
+
+// NewHTTPHostWithOptions constructs a host with the given lifecycle options.
+func NewHTTPHostWithOptions(
+	manager *conf.Manager,
+	log *logger.Logger,
+	setup Setup,
+	options HTTPHostOptions,
+	services ...Service,
+) (*HTTPHost, error) {
 	if manager == nil || log == nil {
 		return nil, errors.New("host requires configuration and logger instances")
 	}
-	h := &HTTPHost{manager: manager, log: log, setup: setup, services: append([]Service(nil), services...)}
+	if options.CloseTimeout < 0 {
+		return nil, errors.New("CloseTimeout must be non-negative")
+	}
+	if options.CloseTimeout == 0 {
+		options.CloseTimeout = lifecycle.DefaultCloseTimeout
+	}
+	h := &HTTPHost{
+		manager: manager, log: log, setup: setup, services: append([]Service(nil), services...),
+		closeTimeout: options.CloseTimeout,
+	}
 	unsubscribe, err := manager.Bind(h.prepareReload)
 	if err != nil {
 		return nil, err
@@ -405,7 +433,6 @@ func (h *HTTPHost) RunWithShutdownHook(
 		h.adminAddress = admin.listener.Addr().String()
 		endpoints = append(endpoints, admin)
 	}
-	h.server = server
 	h.address = main.listener.Addr().String()
 	h.mu.Unlock()
 	workerCtx, cancel := context.WithCancel(logger.WithContext(context.WithoutCancel(ctx), h.log))
@@ -426,12 +453,20 @@ func (h *HTTPHost) RunWithShutdownHook(
 		if preStop != nil {
 			<-preStop
 		}
-		result = errors.Join(result, h.shutdownHTTP(ctx, endpoints, cancelRequests))
+		drainDeadline := time.Now().Add(h.closeTimeout)
+		shutdownCtx, cancelShutdown := context.WithDeadline(
+			context.WithoutCancel(ctx),
+			drainDeadline.Add(h.closeTimeout),
+		)
+		defer cancelShutdown()
+		drainCtx, cancelDrain := context.WithDeadline(shutdownCtx, drainDeadline)
+		result = errors.Join(result, h.shutdownHTTP(drainCtx, endpoints, cancelRequests))
+		cancelDrain()
 		serving.Wait()
 		cancelRequests()
 		cancel()
 		for _, s := range slices.Backward(started) {
-			stopErr, stopped := lifecycle.Stop(ctx, 5*time.Second, s.Stop)
+			stopErr, stopped := lifecycle.Stop(shutdownCtx, h.closeTimeout, s.Stop)
 			result = errors.Join(result, stopErr)
 			if !stopped {
 				break
@@ -479,15 +514,13 @@ func (h *HTTPHost) RunWithShutdownHook(
 }
 
 func (h *HTTPHost) shutdownHTTP(
-	ctx context.Context,
+	drainCtx context.Context,
 	endpoints []httpEndpoint,
 	cancelRequests context.CancelFunc,
 ) error {
 	h.requestMu.Lock()
 	h.draining = true
 	h.requestMu.Unlock()
-	drainCtx, drainCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer drainCancel()
 	shutdown := make(chan error, len(endpoints))
 	for _, endpoint := range endpoints {
 		go func() {

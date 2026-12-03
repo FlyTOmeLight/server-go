@@ -9,8 +9,11 @@ import (
 	"time"
 )
 
+const rollbackTimeout = 5 * time.Second
+
 // Module owns a resource initialized and closed by one Bootstrap.
 // Initialize must release its own partial resources before returning an error.
+// Close must honor the caller's deadline.
 type Module interface {
 	Initialize(context.Context) error
 	Close(context.Context) error
@@ -63,22 +66,31 @@ func (b *Bootstrap) Close(ctx context.Context) error {
 	defer b.mu.Unlock()
 	if !b.closed || len(b.initialized) > 0 {
 		b.closed = true
-		b.closeErr = b.closeInitialized(ctx)
+		b.closeErr = b.closeInitialized(ctx, false)
 	}
 	return b.closeErr
 }
 
 func (b *Bootstrap) rollback(ctx context.Context) error {
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
 	defer cancel()
-	return b.closeInitialized(cleanupCtx)
+	return b.closeInitialized(cleanupCtx, true)
 }
 
-func (b *Bootstrap) closeInitialized(ctx context.Context) error {
+func (b *Bootstrap) closeInitialized(ctx context.Context, splitBudget bool) error {
+	deadline, _ := ctx.Deadline()
 	var errs []error
 	failed := make([]Module, 0)
 	for index, v := range slices.Backward(b.initialized) {
-		if err := v.Close(ctx); err != nil {
+		closeCtx := ctx
+		cancel := func() {}
+		if splitBudget && index > 0 {
+			// Reserve time for the remaining modules and pass on any unused time.
+			closeCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(index+1))
+		}
+		err := v.Close(closeCtx)
+		cancel()
+		if err != nil {
 			errs = append(errs, fmt.Errorf("close module %d: %w", index, err))
 			failed = append(failed, v)
 		}

@@ -68,6 +68,75 @@ func testOptions(t *testing.T) Options {
 	return Options{ConfigPath: path}
 }
 
+func TestRunRejectsNegativeTimeouts(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		options Options
+	}{
+		{name: "InitTimeout", options: Options{InitTimeout: -time.Second}},
+		{name: "CloseTimeout", options: Options{CloseTimeout: -time.Second}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := Run(context.Background(), tc.options, func(context.Context, *Runtime, *struct{}) error {
+				t.Fatal("negative timeout reached build")
+				return nil
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.name+" must be non-negative") {
+				t.Fatalf("invalid %s error = %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestRunFreezesRuntimeBeforeCleanup(t *testing.T) {
+	for _, buildErr := range []error{nil, errors.New("build failed")} {
+		name := "successful build"
+		if buildErr != nil {
+			name = "failed build"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var events []string
+			err := Run(ctx, testOptions(t), func(_ context.Context, runtime *Runtime, _ *struct{}) error {
+				if err := runtime.AddService(&lifecycleService{
+					start: func(context.Context) error { cancel(); return nil },
+					stop: func(ctx context.Context) error {
+						if err := runtime.Initialize(
+							ctx,
+							&testModule{events: &events},
+						); !errors.Is(
+							err,
+							errRuntimeFrozen,
+						) {
+							t.Errorf("escaped Initialize returned %v", err)
+						}
+						if err := runtime.AddService(
+							&testService{events: &events},
+						); !errors.Is(
+							err,
+							errRuntimeFrozen,
+						) {
+							t.Errorf("escaped AddService returned %v", err)
+						}
+						return nil
+					},
+				}); err != nil {
+					return err
+				}
+				return buildErr
+			})
+			wantErr := buildErr
+			if wantErr == nil {
+				wantErr = context.Canceled
+			}
+			if !errors.Is(err, wantErr) || len(events) != 0 {
+				t.Fatalf("Run returned %v, want %v; escaped operations = %v", err, wantErr, events)
+			}
+		})
+	}
+}
+
 func TestRunOwnsServicesAndResourcesOnEveryExit(t *testing.T) {
 	failure := errors.New("operation failed")
 	stopFailure := errors.New("stop failed")
