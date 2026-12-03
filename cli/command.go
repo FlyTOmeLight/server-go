@@ -33,7 +33,7 @@ func NewConfigCommand() *cobra.Command {
 				if !errors.Is(err, fs.ErrNotExist) {
 					return err
 				}
-				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 					return err
 				}
 				if err := os.WriteFile(path, nil, 0o600); err != nil {
@@ -295,7 +295,8 @@ func NewApplyCommand() *cobra.Command {
 	var filenames []string
 	var directory string
 	cmd := &cobra.Command{
-		Use: "apply",
+		Use:         "apply",
+		Annotations: map[string]string{resetFlagsAnnotation: "filename directory"},
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 			if len(filenames) != 0 && directory != "" {
 				return errors.New("can not use both --directory and --filename")
@@ -306,15 +307,16 @@ func NewApplyCommand() *cobra.Command {
 			return setCommandConfig(cmd)
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			out := cmd.OutOrStdout()
 			if directory != "" {
-				return walkDir(cmd.Context(), directory)
+				return walkDir(cmd.Context(), out, directory)
 			}
 			var errs []error
 			for _, filename := range filenames {
 				if err := cmd.Context().Err(); err != nil {
 					return errors.Join(append(errs, err)...)
 				}
-				if err := apply(cmd.Context(), filename); err != nil {
+				if err := apply(cmd.Context(), out, filename); err != nil {
 					errs = append(errs, fmt.Errorf("%s: %w", filename, err))
 				}
 			}
@@ -327,7 +329,7 @@ func NewApplyCommand() *cobra.Command {
 	return cmd
 }
 
-func apply(ctx context.Context, filename string) error {
+func apply(ctx context.Context, out io.Writer, filename string) error {
 	f, fileErr := os.Open(filename)
 	if fileErr != nil {
 		return fileErr
@@ -346,7 +348,7 @@ func apply(ctx context.Context, filename string) error {
 		}
 		var spec *CommandSpec
 		err := d.Decode(&spec)
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
@@ -400,25 +402,28 @@ func apply(ctx context.Context, filename string) error {
 		succeededCount += v
 	}
 
-	fmt.Printf("Apply failed: %v\n", failedCount)
-	PrintJSON(failedMap)
-	fmt.Printf("Apply succeeded: %v\n", succeededCount)
-	PrintJSON(succeededMap)
+	_, failedCountErr := fmt.Fprintf(out, "Apply failed: %v\n", failedCount)
+	failedMapErr := WriteFormatted(out, failedMap, RenderTypeJSON)
+	_, succeededCountErr := fmt.Fprintf(out, "Apply succeeded: %v\n", succeededCount)
+	succeededMapErr := WriteFormatted(out, succeededMap, RenderTypeJSON)
+	outputErr := errors.Join(failedCountErr, failedMapErr, succeededCountErr, succeededMapErr)
 
 	if len(errs) > 0 {
-		fmt.Println("Errors: ")
+		_, err := fmt.Fprintln(out, "Errors: ")
+		outputErr = errors.Join(outputErr, err)
 		for _, err := range errs {
-			fmt.Println(err)
+			_, writeErr := fmt.Fprintln(out, err)
+			outputErr = errors.Join(outputErr, writeErr)
 		}
 
-		return errors.Join(errs...)
+		return errors.Join(append(errs, outputErr)...)
 	}
 
-	fmt.Println("Apply Successful!")
-	return nil
+	_, err := fmt.Fprintln(out, "Apply Successful!")
+	return errors.Join(outputErr, err)
 }
 
-func walkDir(ctx context.Context, directory string) error {
+func walkDir(ctx context.Context, out io.Writer, directory string) error {
 	if directory == "" {
 		return nil
 	}
@@ -433,7 +438,7 @@ func walkDir(ctx context.Context, directory string) error {
 		}
 		if !info.IsDir() &&
 			(strings.HasSuffix(info.Name(), ".yaml") || strings.HasSuffix(info.Name(), ".yml")) {
-			if err := apply(ctx, path); err != nil {
+			if err := apply(ctx, out, path); err != nil {
 				errs = append(errs, fmt.Errorf("%s: %w", path, err))
 			}
 		}
@@ -445,8 +450,9 @@ func walkDir(ctx context.Context, directory string) error {
 func NewVersionCommand() *cobra.Command {
 	var output string
 	cmd := &cobra.Command{
-		Use:   "version",
-		Short: "Print the client and server version information",
+		Use:         "version",
+		Short:       "Print the client and server version information",
+		Annotations: map[string]string{resetFlagsAnnotation: "output"},
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 			err := setCommandConfig(cmd)
 			return err
@@ -469,18 +475,27 @@ func NewVersionCommand() *cobra.Command {
 }
 
 func getVersion(cmd *cobra.Command, outputFormat string) error {
+	ctx := cmd.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var client *sdk.Client
-	if commandLine(cmd.Context()) != nil {
+	if commandLine(ctx) != nil {
 		var err error
-		client, err = Client(cmd.Context())
+		client, err = Client(ctx)
 		if err != nil {
 			return err
 		}
 	} else {
+		configMu.RLock()
 		client = Config.Client
+		configMu.RUnlock()
+		if client == nil {
+			return errClientNotInitialized
+		}
 	}
 	info := Version{ClientVersion: version.GetVersion(), ServerVersion: &version.VersionInfo{}}
-	result, err := client.R().SetContext(cmd.Context()).SetResult(info.ServerVersion).Get("/version")
+	result, err := client.R().SetContext(ctx).SetResult(info.ServerVersion).Get("/version")
 	if err := sdk.Complete(result, err); err != nil {
 		return err
 	}

@@ -32,7 +32,7 @@ func TestSlogAndChildLoggersShareOutputsAndLevel(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(root.Close)
+			t.Cleanup(func() { _ = root.Close() })
 			root.With().Close()
 			child := root.With("component", "worker", zap.Int("attempt", 2))
 			if err := child.Sync(); err != nil {

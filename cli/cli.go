@@ -37,7 +37,7 @@ func commandLine(ctx context.Context) *CommandLine {
 func Client(ctx context.Context) (*sdk.Client, error) {
 	line := commandLine(ctx)
 	if line == nil || line.client == nil {
-		return nil, errors.New("CLI client has not been initialized")
+		return nil, errClientNotInitialized
 	}
 	return line.client, nil
 }
@@ -150,16 +150,29 @@ func (cli *CommandLine) Append(builders ...CommandBuilder) {
 			}
 		}
 
-		persistentPreRunE := cmd.PersistentPreRunE
-		cmd.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
-			err := setCommandConfig(cmd)
-			if err != nil {
+		preRunE, preRun := cmd.PersistentPreRunE, cmd.PersistentPreRun
+		cmd.PersistentPreRunE = func(invoked *cobra.Command, args []string) error {
+			if err := setCommandConfig(invoked); err != nil {
 				return err
 			}
-			if persistentPreRunE == nil {
-				return nil
+			if preRunE != nil {
+				return preRunE(invoked, args)
 			}
-			return persistentPreRunE(cmd, args)
+			if preRun != nil {
+				preRun(invoked, args)
+			} else if !cobra.EnableTraverseRunHooks {
+				// Cobra would have inherited the nearest ancestor's hook.
+				for parent := cmd.Parent(); parent != nil; parent = parent.Parent() {
+					if parent.PersistentPreRunE != nil {
+						return parent.PersistentPreRunE(invoked, args)
+					}
+					if parent.PersistentPreRun != nil {
+						parent.PersistentPreRun(invoked, args)
+						break
+					}
+				}
+			}
+			return nil
 		}
 
 		cli.Root.AddCommand(cmd)
@@ -198,5 +211,32 @@ func (cli *CommandLine) ExecuteContext(ctx context.Context) (err error) {
 		}
 	}
 	attach(cli.Root)
-	return cli.Root.ExecuteContext(execution)
+	executed, err := cli.Root.ExecuteContextC(execution)
+	resetExecutionFlags(executed)
+	return err
+}
+
+const resetFlagsAnnotation = "server-go/reset-flags"
+
+func resetExecutionFlags(cmd *cobra.Command) {
+	if cmd == nil {
+		return
+	}
+	names := strings.Fields(cmd.Annotations[resetFlagsAnnotation])
+	if len(names) == 0 {
+		return
+	}
+	for _, name := range append(names, "help") {
+		flag := cmd.Flags().Lookup(name)
+		if flag == nil || !flag.Changed {
+			continue
+		}
+		if values, ok := flag.Value.(interface{ Replace([]string) error }); ok {
+			// The built-in repeatable filename flag has an empty default.
+			_ = values.Replace(nil)
+		} else {
+			_ = flag.Value.Set(flag.DefValue)
+		}
+		flag.Changed = false
+	}
 }

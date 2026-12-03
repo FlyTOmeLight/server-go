@@ -138,6 +138,7 @@ func createModule(ctx context.Context, req *sdk.CreateModuleRequest) error {
 	if err != nil {
 		return err
 	}
+	defer client.Close()
 	resp, err := client.CreateModule(ctx, req)
 	if err != nil {
 		return err
@@ -152,6 +153,7 @@ func listModule(ctx context.Context, req *sdk.ListModuleRequest) error {
 	if err != nil {
 		return err
 	}
+	defer client.Close()
 	resp, err := client.ListModule(ctx, req)
 	if err != nil {
 		return err
@@ -166,6 +168,7 @@ func getModule(ctx context.Context, req *sdk.GetModuleRequest) error {
 	if err != nil {
 		return err
 	}
+	defer client.Close()
 	resp, err := client.GetModule(ctx, req)
 	if err != nil {
 		return err
@@ -180,6 +183,7 @@ func updateModule(ctx context.Context, req *sdk.UpdateModuleRequest) error {
 	if err != nil {
 		return err
 	}
+	defer client.Close()
 	err = client.UpdateModule(ctx, req)
 	if err != nil {
 		return err
@@ -194,6 +198,7 @@ func deleteModule(ctx context.Context, req *sdk.DeleteModuleRequest) error {
 	if err != nil {
 		return err
 	}
+	defer client.Close()
 	err = client.DeleteModule(ctx, req)
 	if err != nil {
 		return err

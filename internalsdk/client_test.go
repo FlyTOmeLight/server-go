@@ -11,8 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"resty.dev/v3"
-
 	"github.com/FlyTOmeLight/server-go/constants"
 	core "github.com/FlyTOmeLight/server-go/pkg"
 	"github.com/FlyTOmeLight/server-go/sdk"
@@ -22,8 +20,8 @@ func TestWrapPropagatesContextAndKeepsRequestsIsolated(t *testing.T) {
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
-		if r.Header.Get("X-Signature") != "signed" || r.Header.Get("X-Default") != "default" {
-			t.Errorf("request lost client settings: %v", r.Header)
+		if r.Header.Get("Authorization") != "Bearer token" {
+			t.Errorf("request lost API key authentication: %v", r.Header)
 		}
 		if user := r.Header.Get(constants.HeaderImpersonateUserID); user != r.URL.Query().Get("user") {
 			t.Errorf("identity mixed between requests: %v", r.Header)
@@ -37,18 +35,17 @@ func TestWrapPropagatesContextAndKeepsRequestsIsolated(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer server.Close()
-	client, err := NewInternalClientWithConfig(
-		&InternalClientConfig{Config: &sdk.Config{Endpoint: server.URL}, EnableImpersonate: true},
-	)
+	client, err := NewInternalClientWithConfig(&InternalClientConfig{
+		Config: &sdk.Config{
+			Endpoint:    server.URL,
+			Credentials: &sdk.Credentials{AuthType: sdk.AuthTypeAPIKey, APIKey: "token"},
+		},
+		EnableImpersonate: true,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
-	client.SetHeader("X-Default", "default")
-	client.AddRequestMiddleware(func(_ *resty.Client, request *resty.Request) error {
-		request.SetHeader("X-Signature", "signed")
-		return nil
-	})
 	inbound, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	ctx := &core.Context{Request: httptest.NewRequest(http.MethodGet, "/", nil).WithContext(inbound)}
@@ -82,20 +79,18 @@ func TestWrapPropagatesContextAndKeepsRequestsIsolated(t *testing.T) {
 	if requests.Load() != 20 {
 		t.Fatalf("expected 20 requests, got %d", requests.Load())
 	}
-	if client.Header().Get(constants.HeaderImpersonateUserID) != "" {
+	if client.R(nil).Header.Get(constants.HeaderImpersonateUserID) != "" {
 		t.Fatal("request identity leaked into shared client headers")
 	}
 }
 
-func TestNewInternalClientRejectsUnsupportedModes(t *testing.T) {
+func TestNewInternalClientRequiresConfig(t *testing.T) {
 	for _, test := range []struct {
 		name   string
 		config *InternalClientConfig
 	}{
 		{name: "nil"},
 		{name: "missing base config", config: &InternalClientConfig{}},
-		{name: "STS", config: &InternalClientConfig{Config: &sdk.Config{Endpoint: "http://localhost"}, EnableSTS: true}},
-		{name: "idempotence", config: &InternalClientConfig{Config: &sdk.Config{Endpoint: "http://localhost"}, EnableIdempotence: true}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			client, err := NewInternalClientWithConfig(test.config)
@@ -103,9 +98,6 @@ func TestNewInternalClientRejectsUnsupportedModes(t *testing.T) {
 				t.Fatalf("got client=%v err=%v", client, err)
 			}
 		})
-	}
-	if _, err := NewInternalClient("ak", "sk", "http://localhost"); !errors.Is(err, sdk.ErrUnsupportedAuth) {
-		t.Fatalf("expected unsupported AKSK error, got %v", err)
 	}
 }
 

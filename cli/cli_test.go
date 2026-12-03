@@ -17,6 +17,7 @@ import (
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
 
+	"github.com/FlyTOmeLight/server-go/conf"
 	"github.com/FlyTOmeLight/server-go/sdk"
 )
 
@@ -193,6 +194,9 @@ func TestConfigCommandsUseTheirOwnFiles(t *testing.T) {
 		}
 	}
 	for i, file := range files {
+		directory, err := os.Stat(filepath.Dir(file))
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o700), directory.Mode().Perm())
 		config := viper.New()
 		config.SetConfigFile(file)
 		if err := config.ReadInConfig(); err != nil {
@@ -242,7 +246,7 @@ func TestConfigCommandsSetUnsetAndRedact(t *testing.T) {
 	client, err := newClient(line.config)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, client.Close()) })
-	require.Equal(t, 30, client.Config.Timeout)
+	require.Equal(t, 30*time.Second, client.R().Timeout)
 	require.Equal(t, "https://host/?arg=a=b", line.config.GetString("core.endpoint"))
 	for _, key := range []string{"a.", ".b", "a..b"} {
 		_, err := run("set", key+"=sensitive-value")
@@ -293,4 +297,70 @@ func TestStandaloneVersionCommandUsesManualConfiguration(t *testing.T) {
 	default:
 		t.Fatal("manual version command did not request server version")
 	}
+}
+
+func TestGetVersionRequiresInitializedClient(t *testing.T) {
+	previous := Config
+	Config = CommandConfig{}
+	t.Cleanup(func() { Config = previous })
+	require.ErrorIs(t, getVersion(NewVersionCommand(), ""), errClientNotInitialized)
+}
+
+func TestCommandLineResetsVersionAndEncryptFlags(t *testing.T) {
+	t.Setenv(conf.EnvSecretKey, "0123456789abcdef")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"AppVersion":"running"}`))
+	}))
+	defer server.Close()
+	line := configuredLine(t, server.URL)
+	var output bytes.Buffer
+	line.Root.SetOut(&output)
+	run := func(args ...string) (string, error) {
+		output.Reset()
+		line.Root.SetArgs(args)
+		err := line.ExecuteContext(t.Context())
+		return output.String(), err
+	}
+	got, err := run("version", "-o", "yaml")
+	require.NoError(t, err)
+	require.Contains(t, got, "serverVersion:")
+	got, err = run("version")
+	require.NoError(t, err)
+	require.Contains(t, got, `"serverVersion"`)
+
+	line.Root.SetIn(bytes.NewBufferString("from stdin"))
+	got, err = run("encrypt", "--stdin")
+	require.NoError(t, err)
+	require.Contains(t, got, "v1:")
+	got, err = run("encrypt", "from argument")
+	require.NoError(t, err)
+	require.Contains(t, got, "v1:")
+}
+
+func TestAppendPreservesPersistentPreRun(t *testing.T) {
+	line := configuredLine(t, "http://localhost:1")
+	var calls []string
+	line.Root.PersistentPreRun = func(*cobra.Command, []string) { calls = append(calls, "root") }
+	line.Append(testCommandBuilder{newCommand: func() *cobra.Command {
+		domain := &cobra.Command{Use: "domain", PersistentPreRun: func(cmd *cobra.Command, _ []string) {
+			_, err := Client(cmd.Context())
+			require.NoError(t, err)
+			calls = append(calls, "domain")
+		}}
+		domain.AddCommand(&cobra.Command{Use: "child", Run: func(*cobra.Command, []string) {
+			calls = append(calls, "child")
+		}})
+		return domain
+	}}, testCommandBuilder{newCommand: func() *cobra.Command {
+		return &cobra.Command{Use: "plain", Run: func(*cobra.Command, []string) {
+			calls = append(calls, "plain")
+		}}
+	}})
+	line.Root.SetArgs([]string{"domain", "child"})
+	require.NoError(t, line.ExecuteContext(t.Context()))
+	require.Equal(t, []string{"domain", "child"}, calls)
+	line.Root.SetArgs([]string{"plain"})
+	require.NoError(t, line.ExecuteContext(t.Context()))
+	require.Equal(t, []string{"domain", "child", "root", "plain"}, calls)
 }

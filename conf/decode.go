@@ -34,13 +34,14 @@ var (
 	secretDecryptorMu sync.RWMutex
 )
 
-// SetSecretDecryptor 替换默认的密文解密实现
+// SetSecretDecryptor 替换密文解密实现，传入 nil 恢复默认实现。
 func SetSecretDecryptor(decryptor func(ciphertext string) (string, error)) {
-	if decryptor != nil {
-		secretDecryptorMu.Lock()
-		defer secretDecryptorMu.Unlock()
-		secretDecryptor = decryptor
+	if decryptor == nil {
+		decryptor = defaultSecretDecryptor
 	}
+	secretDecryptorMu.Lock()
+	defer secretDecryptorMu.Unlock()
+	secretDecryptor = decryptor
 }
 
 // ValueDecodeHookFunc 返回 mapstructure.DecodeHookFunc，
@@ -129,7 +130,7 @@ func resolvePlaceholder(kind, spec string) (string, error) {
 		secretDecryptorMu.RUnlock()
 		plaintext, err := decryptor(strings.TrimSpace(spec))
 		if err != nil {
-			return "", fmt.Errorf("DecryptSecretError: %v", err)
+			return "", fmt.Errorf("DecryptSecretError: %w", err)
 		}
 		return plaintext, nil
 	case "env":
@@ -145,7 +146,7 @@ func resolvePlaceholder(kind, spec string) (string, error) {
 		path := strings.TrimSpace(spec)
 		content, err := os.ReadFile(path)
 		if err != nil {
-			return "", fmt.Errorf("ReadFileError path: %s, err: %v", path, err)
+			return "", fmt.Errorf("ReadFileError path: %s, err: %w", path, err)
 		}
 		// 去除文件末尾的换行符，兼容密钥文件以换行结尾的常见写法
 		return strings.TrimRight(string(content), "\r\n"), nil

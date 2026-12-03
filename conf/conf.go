@@ -160,7 +160,7 @@ func normalizeValue(value any) any {
 
 func stringToWeakSliceHookFunc(sep string) mapstructure.DecodeHookFunc {
 	return func(f reflect.Type, t reflect.Type, data any) (any, error) {
-		if f.Kind() != reflect.String || t.Kind() != reflect.Slice {
+		if f.Kind() != reflect.String || t.Kind() != reflect.Slice || t.Elem().Kind() == reflect.Uint8 {
 			return data, nil
 		}
 		raw := data.(string)
@@ -303,19 +303,24 @@ func cloneCollection(value reflect.Value) reflect.Value {
 }
 
 // Prepare validates a replacement and returns a non-failing commit action.
-// It must not mutate live resources before returning successfully.
+// Prepare must not mutate live resources before returning successfully. Prepare and
+// commit may change subscriptions but must not call Bind, Update, or Reload.
 type Prepare func(previous, next *Config, changedKeys []string) (commit func(), err error)
 
 // Manager owns configuration snapshots, reload subscriptions, and a file watcher.
 type Manager struct {
-	path     string
-	mu       sync.RWMutex
-	reloadMu sync.Mutex
-	current  *Config
-	handlers map[uint64]Prepare
-	nextID   uint64
-	cancel   context.CancelFunc
-	done     chan struct{}
+	path string
+
+	mu      sync.RWMutex
+	current *Config
+	cancel  context.CancelFunc
+	done    chan struct{}
+
+	reloadMu sync.Mutex // serializes Bind and Update through commit
+
+	subscriberMu sync.Mutex
+	handlers     map[uint64]Prepare
+	nextID       uint64
 }
 
 func NewManager(path string) (*Manager, error) {
@@ -373,14 +378,22 @@ func (m *Manager) Snapshot() *Config {
 	return m.current.Clone()
 }
 
-// Subscribe installs a staged replacement hook. Call the returned function to unsubscribe.
+// Subscribe installs a staged replacement hook. Changes to subscriptions take effect
+// on the next update that collects its handlers. Call the returned function to unsubscribe.
 func (m *Manager) Subscribe(handler Prepare) func() {
 	if handler == nil {
 		return func() {}
 	}
-	m.reloadMu.Lock()
-	defer m.reloadMu.Unlock()
-	return m.subscribe(handler)
+	m.subscriberMu.Lock()
+	defer m.subscriberMu.Unlock()
+	m.nextID++
+	id := m.nextID
+	m.handlers[id] = handler
+	return func() {
+		m.subscriberMu.Lock()
+		defer m.subscriberMu.Unlock()
+		delete(m.handlers, id)
+	}
 }
 
 // Bind initializes a subscriber from the current snapshot and then subscribes it
@@ -399,14 +412,22 @@ func (m *Manager) Bind(handler Prepare) (func(), error) {
 	if commit != nil {
 		commit()
 	}
-	return m.subscribe(handler), nil
+	return m.Subscribe(handler), nil
 }
 
-func (m *Manager) subscribe(handler Prepare) func() {
-	m.nextID++
-	id := m.nextID
-	m.handlers[id] = handler
-	return func() { m.reloadMu.Lock(); defer m.reloadMu.Unlock(); delete(m.handlers, id) }
+func (m *Manager) subscribers() []Prepare {
+	m.subscriberMu.Lock()
+	defer m.subscriberMu.Unlock()
+	ids := make([]uint64, 0, len(m.handlers))
+	for id := range m.handlers {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	handlers := make([]Prepare, 0, len(ids))
+	for _, id := range ids {
+		handlers = append(handlers, m.handlers[id])
+	}
+	return handlers
 }
 
 func changedKeys(previous, next *Config) []string {
@@ -444,14 +465,9 @@ func (m *Manager) Update(next *Config) error {
 	if len(keys) == 0 {
 		return nil
 	}
-	ids := make([]uint64, 0, len(m.handlers))
-	for id := range m.handlers {
-		ids = append(ids, id)
-	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	var commits []func()
-	for _, id := range ids {
-		commit, err := m.handlers[id](previous.Clone(), candidate.Clone(), append([]string(nil), keys...))
+	for _, handler := range m.subscribers() {
+		commit, err := handler(previous.Clone(), candidate.Clone(), append([]string(nil), keys...))
 		if err != nil {
 			return err
 		}
@@ -479,7 +495,16 @@ func (m *Manager) Reload() error {
 	return m.Update(next)
 }
 
-// Watch starts one owned watcher. Replacement errors preserve the previous snapshot.
+func (m *Manager) reloadForWatch() (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("configuration reload panic: %v", recovered)
+		}
+	}()
+	return m.Reload()
+}
+
+// Watch starts one owned watcher and reports reload errors and panics to onError.
 func (m *Manager) Watch(ctx context.Context, onError func(error)) error {
 	if m.path == "" {
 		return errors.New("configuration has no file path")
@@ -530,7 +555,7 @@ func (m *Manager) Watch(ctx context.Context, onError func(error)) error {
 					return
 				}
 				reload = nil
-				if err := m.Reload(); err != nil && onError != nil {
+				if err := m.reloadForWatch(); err != nil && onError != nil {
 					onError(err)
 				}
 			case err, ok := <-watcher.Errors:

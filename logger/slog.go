@@ -40,7 +40,6 @@ func (l *Logger) With(args ...any) *Logger {
 		log:         l.log.With(fields...),
 		atomicLevel: l.atomicLevel,
 		addCaller:   l.addCaller,
-		files:       l.files,
 		borrowed:    true,
 	}
 }

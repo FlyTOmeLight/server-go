@@ -2,7 +2,7 @@ package command
 
 import (
 	"context"
-	"strings"
+	"net/url"
 
 	"github.com/FlyTOmeLight/server-go/cli"
 
@@ -14,7 +14,10 @@ func initClient(ctx context.Context) (*sdk.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	base = base.Clone()
-	base.SetBaseURL(strings.TrimRight(base.Config.Endpoint, "/") + "/helloworld/internal")
-	return &sdk.Client{Client: base}, nil
+	config := *base.Config
+	config.Endpoint, err = url.JoinPath(config.Endpoint, "/helloworld/internal")
+	if err != nil {
+		return nil, err
+	}
+	return sdk.NewClientWithConfig(&config)
 }

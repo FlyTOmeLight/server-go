@@ -10,12 +10,15 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/BurntSushi/toml"
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"gopkg.in/natefinch/lumberjack.v2"
+
+	"github.com/FlyTOmeLight/server-go/constants"
 )
 
 type Config struct {
@@ -41,9 +44,60 @@ type Logger struct {
 	log         *zap.Logger
 	atomicLevel *zap.AtomicLevel
 	addCaller   bool
-	files       []io.Closer
+	outputs     []*logOutput
 	borrowed    bool
 	closeOnce   sync.Once
+	closeErr    error
+}
+
+// The same sink is shared by Zap, child loggers and slog handlers.
+type logOutput struct {
+	mu     sync.Mutex
+	writer zapcore.WriteSyncer
+	closer io.Closer
+	closed bool
+}
+
+func (o *logOutput) Write(p []byte) (int, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.closed {
+		return len(p), nil
+	}
+	return o.writer.Write(p)
+}
+
+func (o *logOutput) Sync() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.closed {
+		return nil
+	}
+	return o.writer.Sync()
+}
+
+func (o *logOutput) close() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.closed = true
+	err := o.writer.Sync()
+	if o.closer != nil {
+		err = errors.Join(err, o.closer.Close())
+	}
+	return err
+}
+
+type consoleOutput struct{ zapcore.WriteSyncer }
+
+func (o consoleOutput) Sync() error {
+	return consoleSyncError(o.WriteSyncer.Sync())
+}
+
+func consoleSyncError(err error) error {
+	if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTTY) || errors.Is(err, syscall.EBADF) {
+		return nil
+	}
+	return err
 }
 
 // ParseConfigFile reads an explicit TOML path.
@@ -81,15 +135,11 @@ func NewLogger(config *Config) (*Logger, error) {
 		if output.Level != "" {
 			var outputLevel zapcore.Level
 			if err := outputLevel.UnmarshalText([]byte(output.Level)); err != nil {
-				l.Close()
-				return nil, err
+				return nil, errors.Join(err, l.Close())
 			}
-			enabled = outputLevel
-			if config.Level != "" {
-				enabled = zap.LevelEnablerFunc(func(candidate zapcore.Level) bool {
-					return outputLevel.Enabled(candidate) && atomicLevel.Enabled(candidate)
-				})
-			}
+			enabled = zap.LevelEnablerFunc(func(candidate zapcore.Level) bool {
+				return outputLevel.Enabled(candidate) && atomicLevel.Enabled(candidate)
+			})
 		}
 		outputType := strings.ToLower(output.Type)
 		format := strings.ToLower(output.Format)
@@ -108,23 +158,20 @@ func NewLogger(config *Config) (*Logger, error) {
 		case "console":
 			encoder = zapcore.NewConsoleEncoder(encoderConfig)
 		default:
-			l.Close()
-			return nil, fmt.Errorf("unsupported log format: %s", output.Format)
+			return nil, errors.Join(fmt.Errorf("unsupported log format: %s", output.Format), l.Close())
 		}
-		var writer zapcore.WriteSyncer
+		sink := &logOutput{}
 		switch outputType {
 		case "console", "stderr":
-			writer = zapcore.Lock(zapcore.AddSync(os.Stderr))
+			sink.writer = consoleOutput{WriteSyncer: os.Stderr}
 		case "stdout":
-			writer = zapcore.Lock(zapcore.AddSync(os.Stdout))
+			sink.writer = consoleOutput{WriteSyncer: os.Stdout}
 		case "file":
 			if output.Path == "" {
-				l.Close()
-				return nil, errors.New("log file path is empty")
+				return nil, errors.Join(errors.New("log file path is empty"), l.Close())
 			}
 			if err := os.MkdirAll(filepath.Dir(output.Path), 0o755); err != nil {
-				l.Close()
-				return nil, err
+				return nil, errors.Join(err, l.Close())
 			}
 			if output.Rotation {
 				file := &lumberjack.Logger{
@@ -134,22 +181,19 @@ func NewLogger(config *Config) (*Logger, error) {
 					MaxBackups: output.MaxBackups,
 					Compress:   output.Compress,
 				}
-				l.files = append(l.files, file)
-				writer = zapcore.AddSync(file)
+				sink.writer, sink.closer = zapcore.AddSync(file), file
 			} else {
 				file, err := os.OpenFile(output.Path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 				if err != nil {
-					l.Close()
-					return nil, err
+					return nil, errors.Join(err, l.Close())
 				}
-				l.files = append(l.files, file)
-				writer = zapcore.Lock(zapcore.AddSync(file))
+				sink.writer, sink.closer = file, file
 			}
 		default:
-			l.Close()
-			return nil, fmt.Errorf("unsupported log output: %s", output.Type)
+			return nil, errors.Join(fmt.Errorf("unsupported log output: %s", output.Type), l.Close())
 		}
-		cores = append(cores, zapcore.NewCore(encoder, writer, enabled))
+		l.outputs = append(l.outputs, sink)
+		cores = append(cores, zapcore.NewCore(encoder, sink, enabled))
 	}
 	l.log = zap.New(zapcore.NewTee(cores...), options...)
 	return l, nil
@@ -179,24 +223,30 @@ func (l *Logger) Level() string {
 	return l.atomicLevel.Level().String()
 }
 
-// Close flushes logs and releases files. Call after all log writers have stopped.
-func (l *Logger) Close() {
+// Close flushes and releases owned outputs and returns their combined errors.
+// Repeated calls return the same result.
+func (l *Logger) Close() error {
 	if l == nil || l.borrowed {
-		return
+		return nil
 	}
 	l.closeOnce.Do(func() {
-		_ = l.Sync()
-		for _, file := range l.files {
-			_ = file.Close()
+		for _, output := range l.outputs {
+			l.closeErr = errors.Join(l.closeErr, output.close())
 		}
 	})
+	return l.closeErr
 }
 
 func (l *Logger) Sync() error {
 	if l == nil || l.log == nil {
 		return nil
 	}
-	return l.log.Sync()
+	err := l.log.Sync()
+	if l.atomicLevel == nil {
+		// The fallback Zap logger writes only to stdout.
+		return consoleSyncError(err)
+	}
+	return err
 }
 
 func (l *Logger) write(ctx context.Context, level zapcore.Level, callerSkip int, format string, args ...any) {
@@ -217,7 +267,7 @@ func contextFields(ctx context.Context) []zap.Field {
 		return nil
 	}
 	var fields []zap.Field
-	if id, ok := ctx.Value("RequestID").(string); ok && id != "" {
+	if id, ok := ctx.Value(constants.KeyRequestID).(string); ok && id != "" {
 		fields = append(fields, zap.String("requestId", id))
 	}
 	if span := trace.SpanContextFromContext(ctx); span.IsValid() {
@@ -265,7 +315,7 @@ func SetDefaultConfig(config *Config) error {
 	previous := defaultLogger
 	defaultLogger = next
 	if previous != consoleLogger {
-		previous.Close()
+		_ = previous.Close()
 	}
 	defaultMu.Unlock()
 	return nil

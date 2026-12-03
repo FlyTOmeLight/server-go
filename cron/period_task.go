@@ -82,25 +82,25 @@ func NewTaskManager(interval time.Duration, concurrency int, autoSync bool) (*Ta
 		return nil, errors.New("task concurrency must be positive")
 	}
 	manager := &TaskManager{
-		tasks: make(map[string]*managedTask), scheduler: cron.New(),
+		tasks: make(map[string]*managedTask),
+		scheduler: cron.New(cron.WithChain(
+			cron.SkipIfStillRunning(cron.DiscardLogger),
+			cron.Recover(cron.DefaultLogger),
+		)),
 		autoSync: autoSync,
 	}
 	pool, err := ants.NewPoolWithFunc(concurrency, func(payload any) {
+		defer manager.active.Done()
 		defer func() {
 			if failure := recover(); failure != nil {
-				// The pool's panic handler reports the panic before marking this job done.
-				panic(failure)
+				manager.reportError(fmt.Errorf("task worker panic: %v\n%s", failure, debug.Stack()))
 			}
-			manager.active.Done()
 		}()
 		task := payload.(*managedTask)
 		if err := manager.execTask(task); err != nil {
 			manager.reportError(fmt.Errorf("execute task %s: %w", task.name, err))
 		}
-	}, ants.WithPanicHandler(func(failure any) {
-		defer manager.active.Done()
-		manager.reportError(fmt.Errorf("task worker panic: %v\n%s", failure, debug.Stack()))
-	}))
+	})
 	if err != nil {
 		return nil, fmt.Errorf("initialize task pool: %w", err)
 	}
@@ -127,6 +127,13 @@ func (m *TaskManager) reportError(err error) {
 	handler, ctx := m.errorHandler, m.runCtx
 	m.mu.RUnlock()
 	if handler != nil {
+		defer func() {
+			if failure := recover(); failure != nil {
+				logger.FromContext(ctx).
+					Errorf(ctx, "task manager error handler panic: %v while reporting %v\n%s",
+						failure, err, debug.Stack())
+			}
+		}()
 		handler(err)
 		return
 	}
@@ -173,16 +180,17 @@ func (m *TaskManager) add(ctx context.Context, name string, task *PeriodTask, sy
 		return errors.New("task manager is stopping")
 	}
 	if old != nil && old.initFailed {
-		if err := m.cleanupFailedInit(ctx, old); err != nil {
+		if err := m.removeWithCleanup(ctx, old); err != nil {
 			return err
 		}
 	} else if old != nil {
-		switch task.updatePolicy {
-		case ForbiddenUpdate:
+		if old.period.updatePolicy == ForbiddenUpdate || task.updatePolicy == ForbiddenUpdate {
 			if syncing {
 				return nil
 			}
 			return errors.New("task already exists")
+		}
+		switch task.updatePolicy {
 		case AutoUpdate:
 			old.period.updateSchedule(task)
 			return nil
@@ -195,18 +203,27 @@ func (m *TaskManager) add(ctx context.Context, name string, task *PeriodTask, sy
 	entry := &managedTask{name: name, period: task}
 	if err := task.init(ctx); err != nil {
 		entry.initFailed = true
-		if cleanupErr := m.cleanupFailedInit(ctx, entry); cleanupErr != nil {
-			m.mu.Lock()
-			m.tasks[name] = entry
-			m.mu.Unlock()
-			return errors.Join(err, cleanupErr)
-		}
-		return err
+		return m.discardUnpublishedTask(ctx, entry, err)
 	}
 	m.mu.Lock()
+	if m.stopping {
+		m.mu.Unlock()
+		return m.discardUnpublishedTask(ctx, entry, errors.New("task manager is stopping"))
+	}
 	m.tasks[name] = entry
 	m.mu.Unlock()
 	return nil
+}
+
+// discardUnpublishedTask requires updateMu. Preserve resources that still need cleanup.
+func (m *TaskManager) discardUnpublishedTask(ctx context.Context, task *managedTask, cause error) error {
+	if err := m.removeWithCleanup(ctx, task); err != nil {
+		m.mu.Lock()
+		m.tasks[task.name] = task
+		m.mu.Unlock()
+		return errors.Join(cause, err)
+	}
+	return cause
 }
 
 func (m *TaskManager) SyncTasks(ctx context.Context, tasks map[string]*PeriodTask, syncErr error) error {
@@ -297,9 +314,8 @@ func (m *TaskManager) remove(ctx context.Context, task *managedTask) error {
 	return nil
 }
 
-// cleanupFailedInit requires updateMu. A failed Init stays owned only while it
-// still needs cleanup.
-func (m *TaskManager) cleanupFailedInit(ctx context.Context, task *managedTask) error {
+// removeWithCleanup requires updateMu.
+func (m *TaskManager) removeWithCleanup(ctx context.Context, task *managedTask) error {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskCleanupTimeout)
 	defer cancel()
 	return m.remove(cleanupCtx, task)
@@ -317,7 +333,7 @@ func (m *TaskManager) execTask(task *managedTask) error {
 	if current != task {
 		return nil
 	}
-	return m.cleanupFailedInit(m.runCtx, task)
+	return m.removeWithCleanup(m.runCtx, task)
 }
 
 func (m *TaskManager) Start(ctx context.Context) error {
@@ -360,7 +376,11 @@ func (m *TaskManager) Stop(ctx context.Context) error {
 	} else {
 		select {
 		case <-m.stop.done:
-			if m.stop.err != nil && len(m.tasks) > 0 {
+			if len(m.tasks) == 0 {
+				m.mu.Unlock()
+				return nil
+			}
+			if m.stop.err != nil {
 				m.stop = &stopAttempt{done: make(chan struct{})}
 				go m.finishStop(ctx, m.stop)
 			}
@@ -407,6 +427,17 @@ func (m *TaskManager) closeTasks(ctx context.Context) error {
 }
 
 func (m *TaskManager) Exec(ctx context.Context) error {
+	m.mu.Lock()
+	if m.stopping || !m.started {
+		m.mu.Unlock()
+		err := errors.New("task manager is not running")
+		m.reportError(err)
+		return err
+	}
+	m.active.Add(1)
+	m.mu.Unlock()
+	defer m.active.Done()
+
 	err := m.exec(ctx)
 	m.reportError(err)
 	return err
@@ -416,10 +447,10 @@ func (m *TaskManager) exec(ctx context.Context) error {
 	m.execMu.Lock()
 	defer m.execMu.Unlock()
 	m.mu.RLock()
-	stopping, started := m.stopping, m.started
+	stopping := m.stopping
 	handlers := append([]SyncFunc(nil), m.syncHandlers...)
 	m.mu.RUnlock()
-	if stopping || !started {
+	if stopping {
 		return errors.New("task manager is not running")
 	}
 	if err := ctx.Err(); err != nil {
@@ -457,8 +488,14 @@ func (m *TaskManager) exec(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-func collectSyncedTasks(ctx context.Context, handlers []SyncFunc) (map[string]*PeriodTask, error) {
-	synced := make(map[string]*PeriodTask)
+func collectSyncedTasks(ctx context.Context, handlers []SyncFunc) (synced map[string]*PeriodTask, err error) {
+	defer func() {
+		if failure := recover(); failure != nil {
+			synced = nil
+			err = fmt.Errorf("sync handler panic: %v\n%s", failure, debug.Stack())
+		}
+	}()
+	synced = make(map[string]*PeriodTask)
 	for _, handler := range handlers {
 		tasks, err := handler(ctx)
 		if err != nil {
@@ -493,38 +530,35 @@ type RunPeriod struct {
 }
 
 func (p *RunPeriod) IsValid(target ...time.Time) bool {
-	if p.Start == nil || p.End == nil {
+	if p == nil || p.Start == nil || p.End == nil {
 		return false
 	}
 	now := time.Now()
 	if len(target) > 0 {
 		now = target[0]
 	}
-	start, end := p.Start.In(now.Location()), p.End.In(now.Location())
-	start = time.Date(
-		now.Year(),
-		now.Month(),
-		now.Day(),
-		start.Hour(),
-		start.Minute(),
-		start.Second(),
-		start.Nanosecond(),
-		now.Location(),
-	)
-	end = time.Date(
-		now.Year(),
-		now.Month(),
-		now.Day(),
-		end.Hour(),
-		end.Minute(),
-		end.Second(),
-		end.Nanosecond(),
-		now.Location(),
-	)
+	start, end := runTimeOnDate(*p.Start, now), runTimeOnDate(*p.End, now)
 	if end.Before(start) {
 		return !now.Before(start) || !now.After(end)
 	}
 	return !now.Before(start) && !now.After(end)
+}
+
+// runTimeOnDate resolves a recurring wall time on the target's calendar day.
+func runTimeOnDate(clock, target time.Time) time.Time {
+	year, month, day := target.In(clock.Location()).Date()
+	at := func(day int) time.Time {
+		return time.Date(year, month, day, clock.Hour(), clock.Minute(), clock.Second(),
+			clock.Nanosecond(), clock.Location()).In(target.Location())
+	}
+	boundary := at(day)
+	if boundary.Year() == target.Year() && boundary.YearDay() == target.YearDay() {
+		return boundary
+	}
+	if boundary.Before(target) {
+		return at(day + 1)
+	}
+	return at(day - 1)
 }
 
 func (task *PeriodTask) timeValid(target ...time.Time) bool {

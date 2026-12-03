@@ -1,15 +1,13 @@
 package cli
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
-
-	"github.com/FlyTOmeLight/server-go/sdk"
 )
 
 func TestLogHandlerDefaultsAndCase(t *testing.T) {
@@ -35,9 +33,7 @@ func TestSetConfigRejectsUnsupportedAKSK(t *testing.T) {
 			viper.Reset()
 			t.Cleanup(viper.Reset)
 			viper.SetConfigFile(filepath.Join("testdata", filename))
-			if err := SetConfig(); !errors.Is(err, sdk.ErrUnsupportedAuth) {
-				t.Fatalf("expected unsupported AKSK error, got %v", err)
-			}
+			require.ErrorContains(t, SetConfig(), "use core.api_key")
 		})
 	}
 }
@@ -70,11 +66,48 @@ func TestSetConfigAPIKeyAndInvalidModes(t *testing.T) {
 			}
 			if !test.wantError {
 				client := Config.Client
-				t.Cleanup(func() { _ = client.Close() })
+				t.Cleanup(func() {
+					_ = client.Close()
+					Config.Client = nil
+				})
 				if client.Config.Credentials.APIKey != "token" {
 					t.Fatal("client lost configured API key")
 				}
 			}
 		})
 	}
+}
+
+func TestSetConfigSerializesReloadAndPreservesResourcesOnFailure(t *testing.T) {
+	previous := Config
+	Config = CommandConfig{}
+	viper.Reset()
+	t.Cleanup(func() {
+		_ = Config.Client.Close()
+		Config = previous
+		viper.Reset()
+	})
+	dir := t.TempDir()
+	t.Chdir(dir)
+	path := filepath.Join(dir, "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("core:\n  endpoint: http://localhost\n"), 0o600))
+	viper.SetConfigFile(path)
+
+	var wait sync.WaitGroup
+	for range 8 {
+		wait.Go(func() {
+			if err := SetConfig(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wait.Wait()
+	current := Config.Client
+	require.NotNil(t, current)
+
+	require.NoError(t, os.WriteFile(path, []byte("core:\n  endpoint: invalid\nlog:\n  handler: file\n"), 0o600))
+	require.ErrorContains(t, SetConfig(), "SDK endpoint")
+	require.Same(t, current, Config.Client)
+	_, err := os.Stat(filepath.Join(dir, "logs"))
+	require.ErrorIs(t, err, os.ErrNotExist)
 }

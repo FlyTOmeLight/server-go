@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -200,6 +201,163 @@ func TestNilSubscribers(t *testing.T) {
 	unsubscribe()
 }
 
+func TestPrepareCanChangeSubscriptions(t *testing.T) {
+	manager, err := NewManager(configFile(t, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls []string
+	var unsubscribe func()
+	manager.Subscribe(func(_, next *Config, _ []string) (func(), error) {
+		if next.AppName == "first" {
+			unsubscribe()
+			manager.Subscribe(func(_, next *Config, _ []string) (func(), error) {
+				calls = append(calls, "new: "+next.AppName)
+				return nil, nil
+			})
+		}
+		return nil, nil
+	})
+	unsubscribe = manager.Subscribe(func(_, next *Config, _ []string) (func(), error) {
+		calls = append(calls, "old: "+next.AppName)
+		return nil, nil
+	})
+	for _, name := range []string{"first", "second"} {
+		next := manager.Snapshot()
+		next.AppName = name
+		done := make(chan error, 1)
+		go func() { done <- manager.Update(next) }()
+		if err := waitForConfigEvent(t, done, "update with subscription changes"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if want := []string{"old: first", "new: second"}; !reflect.DeepEqual(calls, want) {
+		t.Fatalf("subscriber calls = %v, want %v", calls, want)
+	}
+}
+
+func TestBindReceivesConcurrentUpdate(t *testing.T) {
+	manager, err := NewManager(configFile(t, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := manager.Snapshot()
+	next.AppName = "updated"
+	building := make(chan struct{})
+	finishBuild := make(chan struct{})
+	releaseBuild := sync.OnceFunc(func() { close(finishBuild) })
+	defer releaseBuild()
+	committed := make(chan string, 2)
+	bound := make(chan error, 1)
+	go func() {
+		_, err := manager.Bind(func(_, next *Config, keys []string) (func(), error) {
+			if len(keys) == 0 {
+				manager.Subscribe(func(_, _ *Config, _ []string) (func(), error) { return nil, nil })()
+				close(building)
+				<-finishBuild
+			}
+			return func() { committed <- next.AppName }, nil
+		})
+		bound <- err
+	}()
+	waitForConfigEvent(t, building, "initial build")
+	starting := make(chan struct{})
+	updated := make(chan error, 1)
+	go func() {
+		close(starting)
+		updated <- manager.Update(next)
+	}()
+	waitForConfigEvent(t, starting, "concurrent update start")
+	select {
+	case err := <-updated:
+		t.Fatalf("update completed during the initial build: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	releaseBuild()
+	if err := waitForConfigEvent(t, bound, "bind completion"); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitForConfigEvent(t, updated, "concurrent update completion"); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"test", "updated"} {
+		if got := waitForConfigEvent(t, committed, "bound subscriber commit"); got != want {
+			t.Fatalf("bound subscriber committed %q, want %q", got, want)
+		}
+	}
+}
+
+func TestUpdateSerializesPrepareAndCommit(t *testing.T) {
+	manager, err := NewManager(configFile(t, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, second := manager.Snapshot(), manager.Snapshot()
+	first.AppName, second.AppName = "first", "second"
+	committing := make(chan struct{})
+	finishCommit := make(chan struct{})
+	releaseCommit := sync.OnceFunc(func() { close(finishCommit) })
+	defer releaseCommit()
+	secondPreparing := make(chan string, 1)
+	committed := make(chan string, 2)
+	manager.Subscribe(func(previous, next *Config, _ []string) (func(), error) {
+		if next.AppName == "second" {
+			secondPreparing <- previous.AppName
+		}
+		return func() {
+			if next.AppName == "first" {
+				close(committing)
+				<-finishCommit
+			}
+			committed <- next.AppName
+		}, nil
+	})
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- manager.Update(first) }()
+	waitForConfigEvent(t, committing, "first commit start")
+	starting := make(chan struct{})
+	secondDone := make(chan error, 1)
+	go func() {
+		close(starting)
+		secondDone <- manager.Update(second)
+	}()
+	waitForConfigEvent(t, starting, "second update start")
+	select {
+	case <-secondPreparing:
+		t.Fatal("second update prepared before the first commit completed")
+	case <-time.After(100 * time.Millisecond):
+	}
+	releaseCommit()
+	for _, done := range []<-chan error{firstDone, secondDone} {
+		if err := waitForConfigEvent(t, done, "update completion"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := waitForConfigEvent(t, secondPreparing, "second prepare"); got != "first" {
+		t.Fatalf("second prepare saw %q as the previous snapshot, want first", got)
+	}
+	for _, want := range []string{"first", "second"} {
+		if got := waitForConfigEvent(t, committed, "subscriber commit"); got != want {
+			t.Fatalf("subscriber committed %q, want %q", got, want)
+		}
+	}
+	if got := manager.Snapshot().AppName; got != "second" {
+		t.Fatalf("final snapshot AppName = %q, want second", got)
+	}
+}
+
+func waitForConfigEvent[T any](t *testing.T, events <-chan T, event string) T {
+	t.Helper()
+	select {
+	case value := <-events:
+		return value
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for %s", event)
+		var zero T
+		return zero
+	}
+}
+
 func TestCloneCopiesTypedCollections(t *testing.T) {
 	type names map[string]string
 	feature := map[string]any{
@@ -321,6 +479,65 @@ func TestWatchAndClose(t *testing.T) {
 	}
 	if err := manager.Close(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestWatchContinuesAfterPreparePanic(t *testing.T) {
+	path := configFile(t, "")
+	manager, err := NewManager(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	committed := make(chan string, 1)
+	manager.Subscribe(func(_, next *Config, _ []string) (func(), error) {
+		if next.AppName == "panics" {
+			panic("subscriber prepare failed")
+		}
+		return func() { committed <- next.AppName }, nil
+	})
+	reloadErrors := make(chan error, 1)
+	if err := manager.Watch(t.Context(), func(err error) {
+		select {
+		case reloadErrors <- err:
+		default:
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := manager.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+	writeVersion := func(name string) {
+		t.Helper()
+		contents := fmt.Sprintf("AppName=%q\nAppCode=100\nRunMode='release'\n", name)
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeVersion("panics")
+	if err := waitForConfigEvent(
+		t,
+		reloadErrors,
+		"panic report",
+	); !strings.Contains(
+		err.Error(),
+		"subscriber prepare failed",
+	) {
+		t.Fatalf("watcher reported %v, want subscriber panic", err)
+	}
+	if got := manager.Snapshot().AppName; got != "test" {
+		t.Fatalf("watcher published %q after a prepare panic", got)
+	}
+	writeVersion("recovered")
+	if got := waitForConfigEvent(t, committed, "reload after panic"); got != "recovered" {
+		t.Fatalf("watcher committed %q, want recovered", got)
+	}
+	if got := manager.Snapshot().AppName; got != "recovered" {
+		t.Fatalf("snapshot AppName = %q, want recovered", got)
 	}
 }
 
@@ -486,8 +703,8 @@ func TestUnresolvedBusinessPlaceholderRejectsLoad(t *testing.T) {
 		t,
 		fmt.Sprintf("[Business]\nPassword=%q\n", "${file: "+filepath.Join(t.TempDir(), "missing")+"}"),
 	)
-	if _, err := Load(path); err == nil {
-		t.Fatal("missing business placeholder source accepted")
+	if _, err := Load(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("Load returned %v, want fs.ErrNotExist", err)
 	}
 }
 
@@ -536,6 +753,7 @@ Business:
   Timeout: 2500ms
   Tags: alpha,beta
   EmptyTags: ""
+  Payload: alpha,beta
 `), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -554,12 +772,13 @@ Business:
 		Timeout   time.Duration
 		Tags      []string
 		EmptyTags []string
+		Payload   []byte
 	}
 	if err := yamlCfg.UnmarshalKey("Business", &business); err != nil {
 		t.Fatal(err)
 	}
 	if business.Timeout != 2500*time.Millisecond || !reflect.DeepEqual(business.Tags, []string{"alpha", "beta"}) ||
-		len(business.EmptyTags) != 0 {
+		len(business.EmptyTags) != 0 || string(business.Payload) != "alpha,beta" {
 		t.Fatalf("business hooks decoded = %+v", business)
 	}
 

@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -8,6 +10,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
@@ -123,4 +126,85 @@ func TestApplyRequiresInputAndJoinsErrors(t *testing.T) {
 		require.ErrorIs(t, err, secondErr)
 		require.NotContains(t, err.Error(), "already exists")
 	}
+}
+
+func TestApplyRejectsInvalidHandlers(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		input   any
+		handler HandlerFunc
+		want    string
+	}{
+		{name: "nil handler", input: &struct{}{}, want: "must not be nil"},
+		{name: "nil input", handler: func(any) error { return nil }, want: "non-nil struct pointer"},
+		{name: "typed nil", input: (*struct{})(nil), handler: func(any) error { return nil }, want: "non-nil struct pointer"},
+		{name: "struct value", input: struct{}{}, handler: func(any) error { return nil }, want: "non-nil struct pointer"},
+		{name: "scalar pointer", input: new(int), handler: func(any) error { return nil }, want: "non-nil struct pointer"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const kind = "InvalidRegistration"
+			require.ErrorContains(t, RegisterApplyHandler(kind, test.input, test.handler), test.want)
+			_, err := GetApplyHandler(kind)
+			require.Error(t, err)
+
+			var contextHandler func(context.Context, any) error
+			if test.handler != nil {
+				contextHandler = func(_ context.Context, input any) error { return test.handler(input) }
+			}
+			cmd := &cobra.Command{}
+			require.ErrorContains(
+				t,
+				RegisterCommandApplyHandler(cmd, kind, test.input, contextHandler),
+				test.want,
+			)
+			require.Nil(t, cmd.Context())
+
+			h := &ApplyHandler{input: test.input, handler: test.handler}
+			require.ErrorContains(t, h.Handle(kind, nil), test.want)
+		})
+	}
+	var nilHandler *ApplyHandler
+	require.ErrorContains(t, nilHandler.Handle("nil", nil), "must not be nil")
+}
+
+func TestApplyResetsInputsAndWritesToCommandOutput(t *testing.T) {
+	line := configuredLine(t, "http://localhost:1")
+	var output bytes.Buffer
+	line.Root.SetOut(&output)
+	calls := 0
+	line.Append(testCommandBuilder{newCommand: func() *cobra.Command {
+		cmd := &cobra.Command{Use: "domain"}
+		require.NoError(
+			t,
+			RegisterCommandApplyHandler(
+				cmd,
+				"Resource",
+				&struct{}{},
+				func(_ context.Context, input any) error {
+					require.NotNil(t, input.(*struct{}))
+					calls++
+					return nil
+				},
+			),
+		)
+		return cmd
+	}})
+	dir := t.TempDir()
+	file := filepath.Join(dir, "file.yaml")
+	require.NoError(t, os.WriteFile(file, []byte("kind: Resource\n"), 0o600))
+
+	line.Root.SetArgs([]string{"apply", "-f", file, "--invalid-flag"})
+	require.Error(t, line.ExecuteContext(t.Context()))
+	line.Root.SetArgs([]string{"apply", "-f", file, "--help"})
+	require.NoError(t, line.ExecuteContext(t.Context()))
+	require.Zero(t, calls)
+
+	for _, args := range [][]string{{"apply", "-f", file}, {"apply", "-d", dir}, {"apply", "-f", file}} {
+		output.Reset()
+		line.Root.SetArgs(args)
+		require.NoError(t, line.ExecuteContext(t.Context()))
+		require.Contains(t, output.String(), "Apply succeeded: 1")
+		require.Contains(t, output.String(), "Apply Successful!")
+	}
+	require.Equal(t, 3, calls)
 }

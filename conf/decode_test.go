@@ -50,12 +50,29 @@ func TestResolveValueSecret(t *testing.T) {
 }
 
 func TestResolveValueSecretError(t *testing.T) {
+	decryptErr := errors.New("decrypt failed")
 	withStubDecryptor(t, func(ciphertext string) (string, error) {
-		return "", errors.New("decrypt failed")
+		return "", decryptErr
 	})
 
 	_, err := ResolveValue("${secret: abc}")
-	assert.NotNil(t, err)
+	assert.ErrorIs(t, err, decryptErr)
+}
+
+func TestSetSecretDecryptorRestoresDefault(t *testing.T) {
+	t.Setenv(EnvSecretKey, "0123456789abcdef")
+	ciphertext, err := EncryptSecret("password")
+	require.NoError(t, err)
+	placeholder := "${secret: " + ciphertext + "}"
+	withStubDecryptor(t, func(string) (string, error) { return "stub", nil })
+	resolved, err := ResolveValue(placeholder)
+	require.NoError(t, err)
+	assert.Equal(t, "stub", resolved)
+
+	SetSecretDecryptor(nil)
+	resolved, err = ResolveValue(placeholder)
+	require.NoError(t, err)
+	assert.Equal(t, "password", resolved)
 }
 
 func TestResolveValueEnv(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 
 	"github.com/spf13/viper"
 
@@ -15,11 +16,14 @@ var ErrEndpointNotFound = errors.New(
 	"CLI endpoint is empty, please run config set core.endpoint to set a valid endpoint",
 )
 
+var errClientNotInitialized = errors.New("CLI client has not been initialized")
+
 var (
 	ConfigName      string
 	ConfigFilePath  string
 	ConfigEnvPrefix string
 	Config          CommandConfig
+	configMu        sync.RWMutex
 )
 
 type CommandConfig struct {
@@ -27,6 +31,9 @@ type CommandConfig struct {
 }
 
 func SetConfig() error {
+	configMu.Lock()
+	defer configMu.Unlock()
+
 	if err := viper.ReadInConfig(); err != nil {
 		return err
 	}
@@ -34,7 +41,6 @@ func SetConfig() error {
 		return ErrEndpointNotFound
 	}
 
-	setLog(viper.GetViper())
 	client, err := newClient(viper.GetViper())
 	if err != nil {
 		return err
@@ -44,6 +50,7 @@ func SetConfig() error {
 			return errors.Join(err, client.Close())
 		}
 	}
+	setLog(viper.GetViper())
 	Config.Client = client
 	return nil
 }
@@ -75,38 +82,20 @@ func setLog(config *viper.Viper) {
 func newClient(config *viper.Viper) (*sdk.Client, error) {
 	configuration := sdk.Config{
 		Endpoint: config.GetString("core.endpoint"),
-		Timeout:  30,
+		Timeout:  config.GetInt("core.timeout"),
+		Retry:    config.GetInt("core.retry"),
 	}
 
-	ak := config.GetString("core.access_key")
-	sk := config.GetString("core.secret_key")
-	if ak != "" || sk != "" {
-		configuration.Credentials = &sdk.Credentials{
-			AuthType:        sdk.AuthTypeAKSK,
-			AccessKeyId:     ak,
-			SecretAccessKey: sk,
-		}
+	if config.GetString("core.access_key") != "" || config.GetString("core.secret_key") != "" {
+		return nil, errors.New("CLI config no longer supports access_key or secret_key; use core.api_key")
 	}
 
 	apiKey := config.GetString("core.api_key")
 	if apiKey != "" {
-		if ak != "" || sk != "" {
-			return nil, errors.New("CLI config must select one authentication mode")
-		}
 		configuration.Credentials = &sdk.Credentials{
 			AuthType: sdk.AuthTypeAPIKey,
 			APIKey:   apiKey,
 		}
-	}
-
-	if config.IsSet("core.timeout") {
-		timeout := config.GetInt("core.timeout")
-		configuration.Timeout = timeout
-	}
-
-	if config.IsSet("core.retry") {
-		retry := config.GetInt("core.retry")
-		configuration.Retry = retry
 	}
 
 	return sdk.NewClientWithConfig(&configuration)

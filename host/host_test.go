@@ -91,7 +91,7 @@ func newTestHostWithSetup(
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(log.Close)
+	t.Cleanup(func() { _ = log.Close() })
 	h, err := NewHTTPHost(manager, log, setup, service)
 	if err != nil {
 		t.Fatal(err)
@@ -205,7 +205,7 @@ func TestReloadSetupCanReadHostAddress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(log.Close)
+	t.Cleanup(func() { _ = log.Close() })
 	var h *HTTPHost
 	h, err = NewHTTPHost(manager, log, func(*core.Engine, *conf.Config) error {
 		if h != nil {
@@ -580,7 +580,7 @@ func TestHTTPHostTLS(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(log.Close)
+			t.Cleanup(func() { _ = log.Close() })
 			h.log = log
 			cancel, done := startTestHost(t, h)
 			defer func() {
@@ -756,7 +756,7 @@ func TestConstructionDoesNotMissReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(log.Close)
+	t.Cleanup(func() { _ = log.Close() })
 	entered, release := make(chan struct{}), make(chan struct{})
 	var builds atomic.Int32
 	setup := func(*core.Engine, *conf.Config) error {

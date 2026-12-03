@@ -101,9 +101,10 @@ func TestPagingRequest_GetPageSize(t *testing.T) {
 }
 
 func TestPagingRequest_Offset(t *testing.T) {
-	paging := PagingRequest{}
-	actual := paging.Offset()
-	assert.Equal(t, 0, actual)
+	assert.Equal(t, 0, (PagingRequest{}).Offset())
+	assert.Equal(t, 20, (PagingRequest{PageNo: 3, PageSize: 10}).Offset())
+	assert.Equal(t, math.MaxInt-1, (PagingRequest{PageNo: math.MaxInt, PageSize: 1}).Offset())
+	assert.Equal(t, math.MaxInt, (PagingRequest{PageNo: math.MaxInt, PageSize: math.MaxInt}).Offset())
 }
 
 func TestPagingRequest_Limit(t *testing.T) {
