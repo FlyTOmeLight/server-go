@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"time"
 
@@ -65,15 +66,15 @@ func Transaction(ctx context.Context, database *DB, options TransactionOptions, 
 			}
 			return err
 		}
-		err := database.WithContext(ctx).
-			Transaction(fn, &sql.TxOptions{Isolation: options.Isolation, ReadOnly: options.ReadOnly})
+		err, retryable := runTransactionAttempt(ctx, database,
+			&sql.TxOptions{Isolation: options.Isolation, ReadOnly: options.ReadOnly}, fn)
 		if err == nil {
 			return nil
 		}
 		if ctx.Err() != nil {
 			return errors.Join(ctx.Err(), err)
 		}
-		if attempt == attempts || !transactionAborted(database, err) {
+		if attempt == attempts || !retryable {
 			return err
 		}
 		lastErr = err
@@ -92,12 +93,56 @@ func Transaction(ctx context.Context, database *DB, options TransactionOptions, 
 	}
 }
 
+// A failed attempt can be repeated only after a rollback or an authoritative server abort.
+func runTransactionAttempt(
+	ctx context.Context, database *DB, options *sql.TxOptions, fn func(*DB) error,
+) (err error, retryable bool) {
+	tx := database.WithContext(ctx).Begin(options)
+	if tx.Error != nil {
+		return tx.Error, transactionAborted(database, tx.Error)
+	}
+	commitAttempted, committed := false, false
+	defer func() {
+		if committed {
+			return
+		}
+		// Use the committer directly so GORM cannot mix this error with tx.Error
+		// or translate away a driver code.
+		committer, ok := tx.Statement.ConnPool.(gorm.TxCommitter)
+		rollbackErr := gorm.ErrInvalidTransaction
+		if ok {
+			rollbackErr = committer.Rollback()
+		}
+		if rollbackErr == nil || commitAttempted {
+			return
+		}
+		if err != nil {
+			err = errors.Join(err, fmt.Errorf("rollback transaction: %w", rollbackErr))
+		}
+		// PostgreSQL and MySQL report codes that prove a server-side abort.
+		if database.Dialector.Name() == "sqlite" {
+			retryable = false
+		}
+	}()
+	if err := fn(tx); err != nil {
+		return err, transactionAborted(database, err)
+	}
+	commitAttempted = true
+	if err := tx.Commit().Error; err != nil {
+		// SQLite busy errors may be retried at begin or after a successful
+		// callback rollback. Leave commit errors with the caller.
+		return err, database.Dialector.Name() != "sqlite" && transactionAborted(database, err)
+	}
+	committed = true
+	return nil, false
+}
+
 func validTransactionDB(database *DB) bool {
 	return database != nil && database.Statement != nil && database.Config != nil && database.Dialector != nil
 }
 
-// These server error codes guarantee the transaction was aborted. Lock timeouts,
-// unique conflicts, and network/commit errors do not provide that guarantee.
+// Classify server abort codes and SQLite lock contention. The caller also
+// checks the transaction stage and rollback outcome before retrying.
 func transactionAborted(database *DB, err error) bool {
 	if !validTransactionDB(database) {
 		return false

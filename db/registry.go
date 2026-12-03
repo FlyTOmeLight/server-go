@@ -1,6 +1,8 @@
 package db
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"sync"
 )
@@ -12,8 +14,8 @@ type DriverOpener func(config *Config) (*DB, error)
 // It returns (nil, false) when the error does not belong to that driver.
 type ErrorMapper func(err error) (error, bool)
 
-// TransactionAbortedChecker reports whether err indicates the database already
-// aborted and rolled back the whole transaction so a retry is safe.
+// TransactionAbortedChecker recognizes driver errors eligible for whole-transaction retry.
+// Transaction also checks the stage and rollback outcome where required by the driver.
 type TransactionAbortedChecker func(err error) bool
 
 type namedErrorMapper struct {
@@ -23,13 +25,39 @@ type namedErrorMapper struct {
 
 var (
 	registryMu        sync.RWMutex
-	drivers           = make(map[string]DriverOpener)
+	drivers           = make(map[string]ContextDriverOpener)
 	errorMappers      []namedErrorMapper
 	abortedTxCheckers = make(map[string]TransactionAbortedChecker)
+	driverErrorCodes  = make(map[string]func(error) (int, bool))
 )
 
 // RegisterDriver registers a GORM opener for the given Config.Driver constant.
 func RegisterDriver(name string, opener DriverOpener) {
+	if name == "" || opener == nil {
+		return
+	}
+	RegisterContextDriver(name, func(ctx context.Context, config *Config) (*DB, error) {
+		database, err := opener(config)
+		if err != nil {
+			return nil, err
+		}
+		connection, err := database.DB()
+		if err != nil {
+			return nil, err
+		}
+		if err := connection.PingContext(ctx); err != nil {
+			return nil, errors.Join(err, connection.Close())
+		}
+		return database, nil
+	})
+}
+
+// ContextDriverOpener constructs a GORM handle and verifies connectivity using ctx.
+// The opener owns cleanup if initialization fails.
+type ContextDriverOpener func(ctx context.Context, config *Config) (*DB, error)
+
+// RegisterContextDriver registers an opener that manages its own connectivity check.
+func RegisterContextDriver(name string, opener ContextDriverOpener) {
 	if name == "" || opener == nil {
 		return
 	}
@@ -64,7 +92,7 @@ func RegisterTransactionAbortedChecker(dialectorName string, checker Transaction
 	registryMu.Unlock()
 }
 
-func lookupDriver(name string) (DriverOpener, bool) {
+func lookupDriver(name string) (ContextDriverOpener, bool) {
 	registryMu.RLock()
 	opener, ok := drivers[name]
 	registryMu.RUnlock()
@@ -117,4 +145,20 @@ func unregisteredDriverError(name string) error {
 		)
 	}
 	return fmt.Errorf("unsupported database driver: %s", name)
+}
+
+// RegisterDriverErrorCode registers a numeric error code extractor for SQL logs.
+func RegisterDriverErrorCode(dialectorName string, extract func(error) (int, bool)) {
+	if dialectorName == "" || extract == nil {
+		return
+	}
+	registryMu.Lock()
+	driverErrorCodes[dialectorName] = extract
+	registryMu.Unlock()
+}
+
+func lookupDriverErrorCode(dialectorName string) func(error) (int, bool) {
+	registryMu.RLock()
+	defer registryMu.RUnlock()
+	return driverErrorCodes[dialectorName]
 }

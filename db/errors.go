@@ -24,3 +24,19 @@ func NewError(err error) error {
 
 	return fmt.Errorf("%w: %w", serrors.ErrorInternalError, err)
 }
+
+// MapSQLStateError maps PostgreSQL-compatible server error codes used by registered drivers.
+func MapSQLStateError(err error) (error, bool) {
+	var serverErr interface{ SQLState() string }
+	if !errors.As(err, &serverErr) {
+		return nil, false
+	}
+	switch serverErr.SQLState() {
+	case "23505": // unique_violation
+		return serrors.ErrorResourceIsExists, true
+	case "22P02": // invalid_text_representation
+		return serrors.NewInvalidParameter("invalid input syntax"), true
+	default:
+		return nil, false
+	}
+}

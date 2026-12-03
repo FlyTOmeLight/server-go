@@ -5,14 +5,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
@@ -181,6 +184,10 @@ func TestSQLLogsOmitBoundValues(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	wrapped.Logger.Trace(logger.WithContext(t.Context(), log), time.Now(),
+		func() (string, int64) { return "SELECT $1", 0 },
+		fmt.Errorf("driver error: %w", &pgconn.PgError{Code: "22P02", Message: secret}))
+
 	if err := log.Sync(); err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +198,8 @@ func TestSQLLogsOmitBoundValues(t *testing.T) {
 	message := string(logged)
 	if !strings.Contains(message, "secret = ?") || !strings.Contains(message, "secret = $1") ||
 		!strings.Contains(message, "VALUES (?)") ||
-		!strings.Contains(message, `"level":"error"`) || strings.Contains(message, secret) {
+		!strings.Contains(message, `"level":"error"`) || strings.Contains(message, secret) ||
+		!strings.Contains(message, "SQLSTATE=22P02") || !strings.Contains(message, "error_code=1811") {
 		t.Fatalf("unexpected SQL logs: %s", message)
 	}
 }

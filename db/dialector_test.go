@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/migrator"
@@ -151,5 +152,27 @@ func TestTinyIntPreservesFieldSemantics(t *testing.T) {
 				t.Fatalf("driver value error lost: %v", err)
 			}
 		})
+	}
+}
+
+func TestWrappedDialectorAppliesConfigAndTranslatesErrors(t *testing.T) {
+	dialector := NewAIBaseDialector("postgres", postgres.Open("host=localhost"))
+	database, err := gorm.Open(dialector, &gorm.Config{
+		DisableAutomaticPing: true, TranslateError: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := database.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+	naming, ok := database.NamingStrategy.(schema.NamingStrategy)
+	if !ok || naming.IdentifierMaxLength != 63 {
+		t.Fatalf("underlying Apply did not configure naming: %#v", database.NamingStrategy)
+	}
+	if err := database.AddError(&pgconn.PgError{Code: "23505"}); !errors.Is(err, gorm.ErrDuplicatedKey) {
+		t.Fatalf("wrapped postgres error = %v", err)
 	}
 }

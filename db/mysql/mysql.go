@@ -3,8 +3,9 @@ package mysql
 
 import (
 	"errors"
-	"fmt"
+	"net"
 	"regexp"
+	"strconv"
 	"time"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
@@ -20,6 +21,13 @@ var dbOrderErrMsgRegex = regexp.MustCompile("^Unknown column '(?P<column>.+?)' i
 func init() {
 	db.RegisterDriver(db.DriverMySQL, newMySQL)
 	db.RegisterErrorMapper("mysql", mapError)
+	db.RegisterDriverErrorCode("mysql", func(err error) (int, bool) {
+		var driverErr *mysqldriver.MySQLError
+		if errors.As(err, &driverErr) {
+			return int(driverErr.Number), true
+		}
+		return 0, false
+	})
 	db.RegisterTransactionAbortedChecker("mysql", transactionAborted)
 }
 
@@ -28,10 +36,17 @@ func mysqlDSN(config *db.Config) string {
 	dsn.User = config.User
 	dsn.Passwd = config.Password
 	dsn.Net = "tcp"
-	dsn.Addr = fmt.Sprintf("%s:%d", config.Host, config.Port)
+	port := config.Port
+	if port == 0 {
+		port = 3306
+	}
+	dsn.Addr = net.JoinHostPort(config.Host, strconv.Itoa(port))
 	dsn.DBName = config.DB
 	dsn.ParseTime = true
-	dsn.Loc = time.Local
+	dsn.Loc = time.UTC
+	dsn.Timeout = 5 * time.Second
+	dsn.ReadTimeout = 30 * time.Second
+	dsn.WriteTimeout = 30 * time.Second
 	dsn.InterpolateParams = true
 	if config.DSNParams == "" {
 		dsn.Params = map[string]string{"charset": "utf8mb4"}
@@ -42,7 +57,8 @@ func mysqlDSN(config *db.Config) string {
 }
 
 func newMySQL(config *db.Config) (*db.DB, error) {
-	return gorm.Open(db.NewAIBaseDialector("mysql", mysql.Open(mysqlDSN(config))), db.NewGORMConfig(true))
+	dialector := mysql.New(mysql.Config{DSN: mysqlDSN(config), SkipInitializeWithVersion: true})
+	return gorm.Open(db.NewAIBaseDialector("mysql", dialector), db.NewDriverGORMConfig("mysql", true))
 }
 
 func mapError(err error) (error, bool) {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/sqlite"
@@ -49,6 +50,13 @@ func TestUpStatusAndDown(t *testing.T) {
 	require.EqualValues(t, 1, status[0].Version)
 	require.False(t, status[0].Applied)
 	require.True(t, status[0].AppliedAt.IsZero())
+	var historyTables int
+	require.NoError(
+		t,
+		pool.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE name = 'schema_migrations'`).
+			Scan(&historyTables),
+	)
+	require.Zero(t, historyTables, "Status created a history table")
 	require.NoError(t, runner.Up(ctx))
 	require.NoError(t, runner.Up(ctx))
 
@@ -166,4 +174,34 @@ func TestLoadFS(t *testing.T) {
 			require.ErrorContains(t, err, test.want)
 		})
 	}
+}
+
+func TestStatusReadsLegacyTimestampFormats(t *testing.T) {
+	_, pool := openSQLite(t)
+	ctx := t.Context()
+	_, err := pool.ExecContext(ctx, `CREATE TABLE schema_migrations (
+		version BIGINT PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at TEXT NOT NULL)`)
+	require.NoError(t, err)
+	for i, value := range []string{"2040-03-28 08:30:00.123456", "2040-03-28T16:30:00.123456+08:00"} {
+		_, err := pool.ExecContext(
+			ctx,
+			"INSERT INTO schema_migrations VALUES (?, 'test', 'checksum', ?)",
+			i+1,
+			value,
+		)
+		require.NoError(t, err)
+	}
+	runner, err := New(pool, "sqlite")
+	require.NoError(t, err)
+	status, err := runner.Status(ctx)
+	require.NoError(t, err)
+	require.Len(t, status, 2)
+	for _, entry := range status {
+		require.True(t, entry.Applied)
+		require.Equal(t, time.Date(2040, 3, 28, 8, 30, 0, 123456000, time.UTC), entry.AppliedAt)
+	}
+	_, err = pool.ExecContext(ctx, "UPDATE schema_migrations SET applied_at = 'bad' WHERE version = 1")
+	require.NoError(t, err)
+	_, err = runner.Status(ctx)
+	require.ErrorContains(t, err, "read migration 1 timestamp")
 }

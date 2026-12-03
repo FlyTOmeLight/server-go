@@ -34,7 +34,7 @@ func TestNewDBUnregisteredDriver(t *testing.T) {
 	registryMu.Unlock()
 	if had {
 		t.Cleanup(func() {
-			RegisterDriver(DriverClickHouse, saved)
+			RegisterContextDriver(DriverClickHouse, saved)
 		})
 	}
 	database, err := NewDB(
@@ -43,5 +43,25 @@ func TestNewDBUnregisteredDriver(t *testing.T) {
 	)
 	if database != nil || err == nil || !strings.Contains(err.Error(), "db/clickhouse") {
 		t.Fatalf("NewDB returned database=%v, err=%v, want unregistered hint", database, err)
+	}
+}
+
+func TestConfigPortAndPassword(t *testing.T) {
+	for _, driver := range []string{DriverMySQL, DriverPostgreSQL, DriverKingbase, DriverGaussDB, DriverClickHouse} {
+		t.Run(driver, func(t *testing.T) {
+			config := Config{Driver: driver, Host: "localhost", User: "local", DB: "test"}
+			for _, port := range []int{0, 1, 65535} {
+				config.Port = port
+				if err := config.check(); err != nil {
+					t.Errorf("port %d with empty password rejected: %v", port, err)
+				}
+			}
+			for _, port := range []int{-1, 65536} {
+				config.Port = port
+				if err := config.check(); err == nil {
+					t.Errorf("out-of-range port %d accepted", port)
+				}
+			}
+		})
 	}
 }

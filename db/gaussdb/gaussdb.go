@@ -10,10 +10,15 @@ import (
 
 func init() {
 	db.RegisterDriver(db.DriverGaussDB, newGaussDB)
+	db.RegisterErrorMapper("gaussdb", db.MapSQLStateError)
 }
 
 func gaussdbDSN(config *db.Config) string {
-	dsn := db.LibpqDSN(config) + " TimeZone=Asia/Shanghai"
+	settings := *config
+	if settings.TimeZone == "" {
+		settings.TimeZone = "Asia/Shanghai"
+	}
+	dsn := db.LibpqDSN(&settings)
 	if config.DSNParams != "" {
 		return dsn + " " + config.DSNParams
 	}

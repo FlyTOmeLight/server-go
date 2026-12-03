@@ -330,3 +330,45 @@ func TestTransactionUnknownCommitResultDoesNotRetry(t *testing.T) {
 		t.Fatalf("attempts=%d error=%v", attempts, err)
 	}
 }
+
+type failingRollbackPool struct {
+	gorm.ConnPool
+	connection *sql.DB
+	err        error
+}
+
+func (p failingRollbackPool) BeginTx(ctx context.Context, options *sql.TxOptions) (gorm.ConnPool, error) {
+	tx, err := p.connection.BeginTx(ctx, options)
+	if err != nil {
+		return nil, err
+	}
+	return &failingRollbackTx{Tx: tx, err: p.err}, nil
+}
+
+type failingRollbackTx struct {
+	*sql.Tx
+	err error
+}
+
+func (tx failingRollbackTx) Rollback() error { return errors.Join(tx.Tx.Rollback(), tx.err) }
+
+func TestTransactionPreservesRollbackError(t *testing.T) {
+	database := transactionTestDB(t)
+	connection, err := database.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rollbackErr := errors.New("driver rollback failed")
+	callbackErr := errors.New("callback failed")
+	database.Statement.ConnPool = failingRollbackPool{
+		ConnPool:   connection,
+		connection: connection,
+		err:        rollbackErr,
+	}
+	err = Transaction(t.Context(), database, TransactionOptions{}, func(*DB) error {
+		return callbackErr
+	})
+	if !errors.Is(err, callbackErr) || !errors.Is(err, rollbackErr) {
+		t.Fatalf("error lost a cause: %v", err)
+	}
+}

@@ -18,7 +18,7 @@ type AIBaseDialector struct {
 }
 
 // NewAIBaseDialector 创建包装 Dialector。
-// dbType 建议传: "mysql" / "postgres" / "gaussdb" / "dm"（大小写不敏感）。
+// dbType 建议传: "mysql" / "postgres" / "gaussdb"（大小写不敏感）。
 func NewAIBaseDialector(dbType string, dialector gorm.Dialector) *AIBaseDialector {
 	return &AIBaseDialector{Dialector: dialector, dbType: dbType}
 }
@@ -30,8 +30,6 @@ func NewAIBaseDialectorWithIntegerBoolean(dbType string, dialector gorm.Dialecto
 }
 
 // GetDialector 返回内嵌的原始方言。
-// 供需要拿到具体方言类型的驱动使用（如达梦驱动的 Create 回调需要读取 GormMode，
-// 会通过该方法逐层剥离包装器）。
 func (d *AIBaseDialector) GetDialector() gorm.Dialector {
 	return d.Dialector
 }
@@ -62,7 +60,23 @@ func (d *AIBaseDialector) RollbackTo(tx *gorm.DB, name string) error {
 	return savePointer.RollbackTo(tx, name)
 }
 
-// DataTypeOf 是唯一需要实现的方法
+// Apply forwards the underlying dialector's GORM configuration hook.
+func (d *AIBaseDialector) Apply(config *gorm.Config) error {
+	if applier, ok := d.Dialector.(interface{ Apply(*gorm.Config) error }); ok {
+		return applier.Apply(config)
+	}
+	return nil
+}
+
+// Translate forwards driver error translation when GORM enables TranslateError.
+func (d *AIBaseDialector) Translate(err error) error {
+	if translator, ok := d.Dialector.(gorm.ErrorTranslator); ok {
+		return translator.Translate(err)
+	}
+	return err
+}
+
+// DataTypeOf maps explicit GORM types to the underlying SQL dialect.
 func (d *AIBaseDialector) DataTypeOf(field *schema.Field) string {
 	// 1. 获取 gorm 标签中的 type
 	gormType := strings.TrimSpace(getGormTypeFromTag(field))
@@ -81,8 +95,6 @@ func (d *AIBaseDialector) DataTypeOf(field *schema.Field) string {
 		return mapToMysql(gormType, field.AutoIncrement)
 	case "postgres", "postgresql", "gaussdb":
 		return mapToPostgres(gormType, field, d.integerBoolean)
-	case "dameng", "dm":
-		return mapToDameng(gormType)
 	default:
 		return gormType
 	}
@@ -228,7 +240,7 @@ func normalizeSQLIdentifier(value string) string {
 
 // Migrator 必须重写，否则类型转换在建表/迁移时不会生效！
 //
-// 原因：postgres/mysql/gaussdb/达梦驱动的 Migrator(db) 会把驱动"自己"塞进 Migrator 内部的
+// 原因：postgres/mysql/gaussdb 驱动的 Migrator(db) 会把驱动"自己"塞进 Migrator 内部的
 // Config.Dialector，而 GORM 建表、加列、改列时生成列类型走的是这个"内部 Dialector"
 // （migrator.Migrator.DataTypeOf → m.Dialector.DataTypeOf），会完全绕过外层包装。
 // 所以这里用反射把 Migrator 内嵌的 gorm.Dialector 字段替换为 AIBaseDialector 本身，
@@ -365,20 +377,5 @@ func isMysqlIntegerType(gormType string) bool {
 		return true
 	default:
 		return false
-	}
-}
-
-func mapToDameng(gormType string) string {
-	switch strings.ToLower(gormType) {
-	case "tinyint", "tinyint unsigned":
-		return "tinyint"
-	case "datetime":
-		return "DATETIME"
-	case "json":
-		return "JSON"
-	case "longtext", "mediumtext":
-		return "CLOB"
-	default:
-		return gormType
 	}
 }

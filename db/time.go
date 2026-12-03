@@ -32,7 +32,7 @@ func (t UTCTime) Value() (driver.Value, error) {
 	if t.Time.IsZero() {
 		return nil, nil
 	}
-	return t.Time, nil
+	return t.Time.UTC(), nil
 }
 
 func (t *UTCTime) Scan(v any) error {

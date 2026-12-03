@@ -25,6 +25,8 @@ type Config struct {
 	User            string
 	Password        string
 	DSNParams       string
+	SSLMode         string // libpq SSL mode, defaults to disable
+	TimeZone        string // libpq session time zone, defaults to Asia/Shanghai
 	ConnMaxIdleTime int
 	ConnMaxLifeTime int
 	MaxIdleConns    int
@@ -35,6 +37,8 @@ type Config struct {
 
 func (c *Config) check() error {
 	switch {
+	case c.Port < 0 || c.Port > 65535:
+		return errors.New("DBConfig.Port must be between 0 and 65535")
 	case c.MaxIdleConns < 0:
 		return errors.New("DBConfig.MaxIdleConns must be non-negative")
 	case c.MaxOpenConns < 0:
@@ -46,123 +50,24 @@ func (c *Config) check() error {
 	}
 
 	switch c.Driver {
-	case DriverMySQL:
-		return c.checkWithMySQL()
 	case DriverSQLite:
-		return c.checkWithSQLite()
+		if c.DB == "" {
+			return errors.New("DBConfig.DB is empty")
+		}
+		return nil
 	case DriverPostgreSQL:
-		return c.checkWithPostgreSQL()
-	case DriverClickHouse:
-		return c.checkWithClickHouse()
-	case DriverKingbase:
-		return c.checkWithKingbase()
-	case DriverGaussDB:
-		return c.checkWithGaussDB()
-	case "":
-		return c.checkWithMySQL()
+		if c.DSN != "" {
+			return nil
+		}
+	case "", DriverMySQL, DriverClickHouse, DriverKingbase, DriverGaussDB:
 	default:
 		return fmt.Errorf("unsupported database driver: %s", c.Driver)
 	}
-}
-
-func (c *Config) checkWithMySQL() error {
 	if c.Host == "" {
 		return errors.New("DBConfig.Host is empty")
 	}
-	if c.Port == 0 {
-		return errors.New("DBConfig.Port is empty")
-	}
 	if c.User == "" {
 		return errors.New("DBConfig.User is empty")
-	}
-	if c.Password == "" {
-		return errors.New("DBConfig.Password is empty")
-	}
-	if c.DB == "" {
-		return errors.New("DBConfig.DB is empty")
-	}
-	return nil
-}
-
-func (c *Config) checkWithSQLite() error {
-	if c.DB == "" {
-		return errors.New("DBConfig.DB is empty")
-	}
-	return nil
-}
-
-func (c *Config) checkWithPostgreSQL() error {
-	if c.DSN != "" {
-		return nil
-	}
-	if c.Host == "" {
-		return errors.New("DBConfig.Host is empty")
-	}
-	if c.Port == 0 {
-		return errors.New("DBConfig.Port is empty")
-	}
-	if c.User == "" {
-		return errors.New("DBConfig.User is empty")
-	}
-	if c.Password == "" {
-		return errors.New("DBConfig.Password is empty")
-	}
-	if c.DB == "" {
-		return errors.New("DBConfig.DB is empty")
-	}
-	return nil
-}
-
-func (c *Config) checkWithClickHouse() error {
-	if c.Host == "" {
-		return errors.New("DBConfig.Host is empty")
-	}
-	if c.Port == 0 {
-		return errors.New("DBConfig.Port is empty")
-	}
-	if c.User == "" {
-		return errors.New("DBConfig.User is empty")
-	}
-	if c.Password == "" {
-		return errors.New("DBConfig.Password is empty")
-	}
-	if c.DB == "" {
-		return errors.New("DBConfig.DB is empty")
-	}
-	return nil
-}
-
-func (c *Config) checkWithKingbase() error {
-	if c.Host == "" {
-		return errors.New("DBConfig.Host is empty")
-	}
-	if c.Port == 0 {
-		return errors.New("DBConfig.Port is empty")
-	}
-	if c.User == "" {
-		return errors.New("DBConfig.User is empty")
-	}
-	if c.Password == "" {
-		return errors.New("DBConfig.Password is empty")
-	}
-	if c.DB == "" {
-		return errors.New("DBConfig.DB is empty")
-	}
-	return nil
-}
-
-func (c *Config) checkWithGaussDB() error {
-	if c.Host == "" {
-		return errors.New("DBConfig.Host is empty")
-	}
-	if c.Port == 0 {
-		return errors.New("DBConfig.Port is empty")
-	}
-	if c.User == "" {
-		return errors.New("DBConfig.User is empty")
-	}
-	if c.Password == "" {
-		return errors.New("DBConfig.Password is empty")
 	}
 	if c.DB == "" {
 		return errors.New("DBConfig.DB is empty")

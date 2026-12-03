@@ -16,7 +16,10 @@ import (
 	"sync"
 	"time"
 
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
+
+	"github.com/FlyTOmeLight/server-go/db"
 )
 
 type Migration struct {
@@ -113,6 +116,7 @@ type Runner struct {
 	db         *sql.DB
 	migrations []Migration
 	numbered   bool
+	mysql      bool
 	mutex      sync.Mutex
 }
 
@@ -124,7 +128,9 @@ func New(sqlDB *sql.DB, dialect string, opts ...Option) (*Runner, error) {
 	switch strings.ToLower(strings.TrimSpace(dialect)) {
 	case "postgres", "postgresql", "pgx", "gaussdb", "kingbase", "kingbasees":
 		runner.numbered = true
-	case "sqlite", "sqlite3", "mysql":
+	case "mysql":
+		runner.mysql = true
+	case "sqlite", "sqlite3":
 	default:
 		return nil, fmt.Errorf("unsupported migration dialect %q", dialect)
 	}
@@ -171,11 +177,15 @@ func (migration Migration) checksum() string {
 }
 
 func (runner *Runner) ensureTable(ctx context.Context) error {
+	timestampType := "TIMESTAMP"
+	if runner.mysql {
+		timestampType = "DATETIME(6)"
+	}
 	_, err := runner.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
 		version BIGINT PRIMARY KEY,
 		name TEXT NOT NULL,
 		checksum TEXT NOT NULL,
-		applied_at TIMESTAMP NOT NULL
+		applied_at `+timestampType+` NOT NULL
 	)`)
 	return err
 }
@@ -197,19 +207,14 @@ func readHistory(ctx context.Context, reader historyReader) (map[int64]StatusEnt
 		if err := rows.Scan(&entry.Version, &entry.Name, &entry.Checksum, &appliedAt); err != nil {
 			return nil, err
 		}
-		switch value := appliedAt.(type) {
-		case time.Time:
-			entry.AppliedAt = value
-		case []byte:
-			entry.AppliedAt, err = time.Parse(time.DateTime, string(value))
-		case string:
-			entry.AppliedAt, err = time.Parse(time.DateTime, value)
-		default:
-			err = fmt.Errorf("unsupported applied_at type %T", value)
+		if appliedAt == nil {
+			return nil, fmt.Errorf("read migration %d timestamp: applied_at is NULL", entry.Version)
 		}
-		if err != nil {
+		var timestamp db.UTCTime
+		if err := timestamp.Scan(appliedAt); err != nil {
 			return nil, fmt.Errorf("read migration %d timestamp: %w", entry.Version, err)
 		}
+		entry.AppliedAt = timestamp.Time
 		history[entry.Version] = entry
 	}
 	return history, rows.Err()
@@ -266,7 +271,7 @@ func (runner *Runner) Up(ctx context.Context) error {
 			continue
 		}
 		err := runner.transact(ctx, func(tx *sql.Tx) error {
-			if err := runMigration(ctx, tx, migration.UpSQL, migration.Up); err != nil {
+			if err := runner.runMigration(ctx, tx, migration.UpSQL, migration.Up); err != nil {
 				return err
 			}
 			_, err := tx.ExecContext(
@@ -327,7 +332,7 @@ func (runner *Runner) Down(ctx context.Context, steps int) error {
 			rollback = append(rollback, migration)
 		}
 		for _, migration := range rollback {
-			if err := runMigration(ctx, tx, migration.DownSQL, migration.Down); err != nil {
+			if err := runner.runMigration(ctx, tx, migration.DownSQL, migration.Down); err != nil {
 				return fmt.Errorf(
 					"revert migration %d (%s): %w",
 					migration.Version,
@@ -346,12 +351,12 @@ func (runner *Runner) Down(ctx context.Context, steps int) error {
 func (runner *Runner) Status(ctx context.Context) ([]StatusEntry, error) {
 	runner.mutex.Lock()
 	defer runner.mutex.Unlock()
-	if err := runner.ensureTable(ctx); err != nil {
-		return nil, err
-	}
 	history, err := readHistory(ctx, runner.db)
 	if err != nil {
-		return nil, err
+		if !runner.historyMissing(err) {
+			return nil, err
+		}
+		history = make(map[int64]StatusEntry)
 	}
 	for _, migration := range runner.migrations {
 		if _, applied := history[migration.Version]; !applied {
@@ -368,6 +373,21 @@ func (runner *Runner) Status(ctx context.Context) ([]StatusEntry, error) {
 	return status, nil
 }
 
+func (runner *Runner) historyMissing(err error) bool {
+	switch {
+	case runner.mysql:
+		var serverErr *mysqldriver.MySQLError
+		return errors.As(err, &serverErr) && serverErr.Number == 1146
+	case runner.numbered:
+		var serverErr interface{ SQLState() string }
+		return errors.As(err, &serverErr) && serverErr.SQLState() == "42P01"
+	default:
+		// SQLite reports missing tables as generic SQLITE_ERROR, the same code
+		// it uses for malformed queries and other schema errors.
+		return err.Error() == "no such table: schema_migrations"
+	}
+}
+
 func (runner *Runner) transact(ctx context.Context, operation func(*sql.Tx) error) error {
 	tx, err := runner.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -375,20 +395,37 @@ func (runner *Runner) transact(ctx context.Context, operation func(*sql.Tx) erro
 	}
 	defer tx.Rollback()
 	if err := operation(tx); err != nil {
+		if rollbackErr := tx.Rollback(); rollbackErr != nil {
+			return errors.Join(err, fmt.Errorf("rollback migration: %w", rollbackErr))
+		}
 		return err
 	}
 	return tx.Commit()
 }
 
-func runMigration(
+func (runner *Runner) runMigration(
 	ctx context.Context,
 	tx *sql.Tx,
 	statement string,
 	callback func(context.Context, *sql.Tx) error,
 ) error {
 	if strings.TrimSpace(statement) != "" {
-		if _, err := tx.ExecContext(ctx, statement); err != nil {
-			return err
+		statements := []string{statement}
+		if runner.mysql {
+			var sqlMode string
+			if err := tx.QueryRowContext(ctx, "SELECT @@SESSION.sql_mode").Scan(&sqlMode); err != nil {
+				return err
+			}
+			var err error
+			statements, err = splitMySQLStatements(statement, sqlMode)
+			if err != nil {
+				return err
+			}
+		}
+		for _, sql := range statements {
+			if _, err := tx.ExecContext(ctx, sql); err != nil {
+				return err
+			}
 		}
 	}
 	if callback != nil {

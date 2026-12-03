@@ -92,6 +92,19 @@ func TestUTCTimeScanAndValue(t *testing.T) {
 	}
 }
 
+func TestUTCTimeValueConvertsShanghaiToUTC(t *testing.T) {
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := time.Date(2025, 1, 9, 15, 2, 42, 654321000, loc)
+	got, err := (UTCTime{Time: local}).Value()
+	want := time.Date(2025, 1, 9, 7, 2, 42, 654321000, time.UTC)
+	if err != nil || got != want {
+		t.Fatalf("Value() = %v, %v; want %v", got, err, want)
+	}
+}
+
 func TestBaseModel_TimeZoneHandling(t *testing.T) {
 	t.Run("ensure UTC conversion", func(t *testing.T) {
 		// 使用非UTC时区的时间

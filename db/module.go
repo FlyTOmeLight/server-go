@@ -3,14 +3,20 @@ package db
 import (
 	"context"
 	"errors"
+	"sync"
 )
 
 type Module struct {
 	Config *Config
 	DB     *DB
+
+	mu sync.Mutex
 }
 
 func (m *Module) Initialize(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	if m.DB != nil {
 		return errors.New("database module is already initialized")
 	}
@@ -23,6 +29,9 @@ func (m *Module) Initialize(ctx context.Context) error {
 }
 
 func (m *Module) Close(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	if m.DB == nil {
 		return nil
 	}

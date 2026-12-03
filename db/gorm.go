@@ -55,7 +55,10 @@ type BaseDataWithoutDeleted struct {
 
 type DB = gorm.DB
 
-type parameterizedGORMLogger struct{ gormLogger }
+type parameterizedGORMLogger struct {
+	gormLogger
+	driver string
+}
 
 func (l parameterizedGORMLogger) LogMode(level gormlogger.LogLevel) gormlogger.Interface {
 	l.level = level
@@ -66,19 +69,17 @@ func (parameterizedGORMLogger) ParamsFilter(_ context.Context, sql string, _ ...
 	return sql, nil
 }
 
-func (l parameterizedGORMLogger) Trace(ctx context.Context, begin time.Time, query func() (string, int64), err error) {
-	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		// Driver errors can echo bound values. The operation still returns the original error.
-		err = fmt.Errorf("%T", err)
-	}
-	l.gormLogger.Trace(ctx, begin, query, err)
-}
-
 // NewGORMConfig builds the framework's standard GORM configuration for driver openers.
 func NewGORMConfig(disableForeignKeys bool) *gorm.Config {
+	return NewDriverGORMConfig("", disableForeignKeys)
+}
+
+// NewDriverGORMConfig includes the dialector's numeric error codes in redacted SQL logs.
+func NewDriverGORMConfig(dialectorName string, disableForeignKeys bool) *gorm.Config {
 	return &gorm.Config{
 		Logger: parameterizedGORMLogger{
 			gormLogger: gormLogger{level: gormlogger.Info},
+			driver:     dialectorName,
 		},
 		DisableAutomaticPing:                     true,
 		DisableForeignKeyConstraintWhenMigrating: disableForeignKeys,
@@ -104,7 +105,7 @@ func NewDB(ctx context.Context, config *Config) (*DB, error) {
 	if !ok {
 		return nil, unregisteredDriverError(driverName)
 	}
-	db, err := opener(config)
+	db, err := opener(ctx, config)
 	if err != nil {
 		return nil, err
 	}
@@ -113,7 +114,7 @@ func NewDB(ctx context.Context, config *Config) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := connection.PingContext(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, errors.Join(err, connection.Close())
 	}
 	if config.MaxIdleConns > 0 {
@@ -129,7 +130,7 @@ func NewDB(ctx context.Context, config *Config) (*DB, error) {
 		connection.SetConnMaxLifetime(time.Duration(config.ConnMaxLifeTime) * time.Second)
 	}
 
-	return db, err
+	return db, nil
 }
 
 func quoteLibpqValue(value string) string {
@@ -138,7 +139,24 @@ func quoteLibpqValue(value string) string {
 
 // LibpqDSN formats a libpq keyword/value connection string from Config fields.
 func LibpqDSN(config *Config) string {
-	return fmt.Sprintf("host=%s user=%s password=%s dbname=%s port=%d sslmode=disable",
+	port := config.Port
+	if port == 0 {
+		port = 5432
+	}
+	sslMode := config.SSLMode
+	if sslMode == "" {
+		sslMode = "disable"
+	}
+	dsn := fmt.Sprintf("host=%s user=%s password=%s dbname=%s port=%d sslmode=%s",
 		quoteLibpqValue(config.Host), quoteLibpqValue(config.User),
-		quoteLibpqValue(config.Password), quoteLibpqValue(config.DB), config.Port)
+		quoteLibpqValue(config.Password), quoteLibpqValue(config.DB), port, quoteLibpqValue(sslMode))
+	if zone := config.TimeZone; zone != "" {
+		// The GORM libpq dialectors expect unquoted time zones for timestamp codecs.
+		if strings.ContainsAny(zone, " \t\r\n\\'&") {
+			dsn += " TimeZone = " + quoteLibpqValue(zone)
+		} else {
+			dsn += " TimeZone=" + zone
+		}
+	}
+	return dsn
 }

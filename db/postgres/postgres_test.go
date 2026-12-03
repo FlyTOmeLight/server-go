@@ -1,8 +1,9 @@
 package postgres
 
 import (
-	"strings"
+	"os"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/driver/postgres"
@@ -80,13 +81,68 @@ func TestLibpqDSNs(t *testing.T) {
 						wantApp,
 					)
 				}
-				wantTimeZones := 0
+				wantZone := ""
 				if !custom || tc.defaultTime {
-					wantTimeZones = 1
+					wantZone = "Asia/Shanghai"
 				}
-				if got := strings.Count(dsn, "TimeZone=Asia/Shanghai"); got != wantTimeZones {
-					t.Fatalf("DSN has %d default time zones, want %d: %q", got, wantTimeZones, dsn)
+				if got := parsed.RuntimeParams["TimeZone"]; got != wantZone {
+					t.Fatalf("TimeZone = %q, want %q", got, wantZone)
 				}
+			}
+		})
+	}
+}
+
+func TestPostgreSQLTLSAndTimeZone(t *testing.T) {
+	config := &db.Config{Host: "localhost", User: "tester", DB: "test", SSLMode: "require", TimeZone: "UTC"}
+	parsed, err := pgconn.ParseConfig(postgresDSN(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Port != 5432 || parsed.TLSConfig == nil || parsed.RuntimeParams["TimeZone"] != "UTC" {
+		t.Fatalf(
+			"port=%d, TLS=%t, TimeZone=%q",
+			parsed.Port,
+			parsed.TLSConfig != nil,
+			parsed.RuntimeParams["TimeZone"],
+		)
+	}
+}
+
+func TestPostgreSQLSessionTimeZone(t *testing.T) {
+	dsn := os.Getenv("SERVER_GO_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("SERVER_GO_TEST_POSTGRES_DSN not set")
+	}
+	server, err := pgconn.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct{ zone, want string }{
+		{want: "Asia/Shanghai"},
+		{zone: "UTC", want: "UTC"},
+	} {
+		t.Run(test.want, func(t *testing.T) {
+			database, err := db.NewDB(t.Context(), &db.Config{
+				Driver: db.DriverPostgreSQL, Host: server.Host, Port: int(server.Port),
+				User: server.User, Password: server.Password, DB: server.Database, TimeZone: test.zone,
+			})
+			if err != nil {
+				t.Fatal("database connection failed")
+			}
+			pool, err := database.DB()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = pool.Close() })
+			var zone string
+			var timestamp time.Time
+			if err := pool.QueryRowContext(t.Context(), `SELECT current_setting('timezone'),
+				TIMESTAMP '2025-01-09 15:02:42'`).Scan(&zone, &timestamp); err != nil {
+				t.Fatal(err)
+			}
+			if zone != test.want || timestamp.Location().String() != test.want || timestamp.Hour() != 15 {
+				t.Fatalf("unexpected session time zone or timestamp: %q, %v", zone, timestamp)
 			}
 		})
 	}

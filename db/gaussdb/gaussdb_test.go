@@ -1,11 +1,13 @@
 package gaussdb
 
 import (
-	"strings"
+	"fmt"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/HuaweiCloudDeveloper/gaussdb-go/gaussdbconn"
+	"github.com/stretchr/testify/require"
 
+	"github.com/FlyTOmeLight/server-go/apierr"
 	"github.com/FlyTOmeLight/server-go/db"
 )
 
@@ -22,7 +24,7 @@ func TestGaussDBDSN(t *testing.T) {
 			wantApp = "custom%2F value"
 		}
 		dsn := gaussdbDSN(config)
-		parsed, err := pgconn.ParseConfig(dsn)
+		parsed, err := gaussdbconn.ParseConfig(dsn)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -42,8 +44,32 @@ func TestGaussDBDSN(t *testing.T) {
 				wantApp,
 			)
 		}
-		if got := strings.Count(dsn, "TimeZone=Asia/Shanghai"); got != 1 {
-			t.Fatalf("DSN has %d default time zones, want 1: %q", got, dsn)
+		if got := parsed.RuntimeParams["TimeZone"]; got != "Asia/Shanghai" {
+			t.Fatalf("TimeZone = %q, want Asia/Shanghai", got)
 		}
 	}
+}
+
+func TestGaussDBTLSAndTimeZone(t *testing.T) {
+	config := &db.Config{Host: "localhost", User: "tester", DB: "test", SSLMode: "require", TimeZone: "UTC"}
+	parsed, err := gaussdbconn.ParseConfig(gaussdbDSN(config))
+	require.NoError(t, err)
+	require.EqualValues(t, 5432, parsed.Port)
+	require.NotNil(t, parsed.TLSConfig)
+	require.Equal(t, "UTC", parsed.RuntimeParams["TimeZone"])
+}
+
+func TestGaussDBErrorMapping(t *testing.T) {
+	for _, test := range []struct {
+		code string
+		want error
+	}{
+		{code: "23505", want: apierr.ErrorResourceIsExists},
+		{code: "22P02", want: apierr.NewInvalidParameter("invalid input syntax")},
+	} {
+		err := fmt.Errorf("wrapped: %w", &gaussdbconn.GaussdbError{Code: test.code, Detail: "sensitive input"})
+		require.Equal(t, test.want, db.NewError(err))
+	}
+	cause := &gaussdbconn.GaussdbError{Code: "XX000"}
+	require.ErrorIs(t, db.NewError(cause), cause)
 }

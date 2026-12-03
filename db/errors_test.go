@@ -1,7 +1,6 @@
 package db_test
 
 import (
-	"errors"
 	"fmt"
 	"net/http"
 	"testing"
@@ -36,11 +35,6 @@ func TestNewDBError(t *testing.T) {
 			err: &mysql.MySQLError{
 				Number: 1062,
 			},
-			want: serrors.ErrorResourceIsExists,
-		},
-		{
-			desc: "resource is exists(sqlite)",
-			err:  errors.New("UNIQUE constraint failed"),
 			want: serrors.ErrorResourceIsExists,
 		},
 		{

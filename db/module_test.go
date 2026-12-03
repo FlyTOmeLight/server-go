@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"gorm.io/gorm"
@@ -92,5 +94,33 @@ func TestModuleRejectsMissingConfigAndCancelledInitialization(t *testing.T) {
 	}
 	if err := module.Close(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestModuleConcurrentLifecycle(t *testing.T) {
+	module := &db.Module{Config: &db.Config{Driver: db.DriverSQLite, DB: ":memory:"}}
+	var group sync.WaitGroup
+	var opened atomic.Int32
+	for range 8 {
+		group.Go(func() {
+			if err := module.Initialize(t.Context()); err == nil {
+				opened.Add(1)
+			}
+		})
+	}
+	group.Wait()
+	if opened.Load() != 1 {
+		t.Fatalf("successful initializations = %d; want 1", opened.Load())
+	}
+	for range 8 {
+		group.Go(func() {
+			if err := module.Close(t.Context()); err != nil {
+				t.Errorf("concurrent Close: %v", err)
+			}
+		})
+	}
+	group.Wait()
+	if module.DB != nil {
+		t.Fatal("concurrent Close retained database")
 	}
 }
