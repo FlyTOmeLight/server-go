@@ -449,6 +449,7 @@ func changedKeys(previous, next *Config) []string {
 }
 
 // Update validates all subscribers before publishing a replacement.
+// If a commit panics, Update reports the failure after running every commit.
 func (m *Manager) Update(next *Config) error {
 	if next == nil {
 		return errors.New("configuration is nil")
@@ -478,9 +479,22 @@ func (m *Manager) Update(next *Config) error {
 	m.mu.Lock()
 	m.current = candidate
 	m.mu.Unlock()
+	var commitErrors []error
 	for _, commit := range commits {
-		commit()
+		if err := commitSubscriber(commit); err != nil {
+			commitErrors = append(commitErrors, err)
+		}
 	}
+	return errors.Join(commitErrors...)
+}
+
+func commitSubscriber(commit func()) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("configuration subscriber commit panic: %v", recovered)
+		}
+	}()
+	commit()
 	return nil
 }
 

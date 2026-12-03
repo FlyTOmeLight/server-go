@@ -2,6 +2,7 @@ package redisstore
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/FlyTOmeLight/server-go/apierr"
 	"github.com/FlyTOmeLight/server-go/idempotence"
 )
 
@@ -215,18 +217,21 @@ func TestRedisStoreRetainsTerminalOutcomesForWaitersAndRetries(t *testing.T) {
 		response idempotence.Response
 		panics   bool
 		want     error
+		code     string
 	}{
 		{
 			name:     "oversized body",
 			response: idempotence.Response{Status: http.StatusCreated, Body: []byte("oversized")},
 			want:     idempotence.ErrResponseNotReplayable,
+			code:     "IdempotentResponseNotReplayable",
 		},
 		{
 			name:     "uncaptured body",
 			response: idempotence.Response{Status: http.StatusCreated, NonReplayable: true},
 			want:     idempotence.ErrResponseNotReplayable,
+			code:     "IdempotentResponseNotReplayable",
 		},
-		{name: "panic", panics: true, want: idempotence.ErrExecutionFailed},
+		{name: "panic", panics: true, want: idempotence.ErrExecutionFailed, code: "IdempotentOutcomeUnknown"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			backend := newFakeRedis()
@@ -295,6 +300,33 @@ func TestRedisStoreRetainsTerminalOutcomesForWaitersAndRetries(t *testing.T) {
 			}
 			if _, err := waiter.Do(ctx, key, fingerprint, never); !errors.Is(err, tc.want) {
 				t.Fatalf("retry got %v, want %v", err, tc.want)
+			}
+			data, err := backend.Get(ctx, owner.redisKey(key)).Bytes()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var legacy struct {
+				Response *struct {
+					Status int
+					Header http.Header
+					Body   []byte
+				} `json:"response"`
+			}
+			if err := json.Unmarshal(data, &legacy); err != nil {
+				t.Fatal(err)
+			}
+			replay := legacy.Response
+			if replay == nil || replay.Status != http.StatusConflict ||
+				replay.Header.Get("Content-Type") != "application/json; charset=utf-8" {
+				t.Fatalf("legacy reader would not replay a JSON conflict: %+v", replay)
+			}
+			var public apierr.Error
+			if err := json.Unmarshal(replay.Body, &public); err != nil {
+				t.Fatal(err)
+			}
+			if public.Code != tc.code || public.Message != tc.want.Error() ||
+				public.StatusCode != http.StatusConflict {
+				t.Fatalf("legacy JSON conflict = %+v", public)
 			}
 			if _, err := waiter.Do(ctx, key, [32]byte{2}, never); !errors.Is(err, idempotence.ErrConflict) {
 				t.Fatalf("conflicting retry got %v", err)

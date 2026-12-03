@@ -318,6 +318,10 @@ func TestStopWaitsForDirectExecSync(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	releaseSync := sync.OnceFunc(func() { close(release) })
 	defer releaseSync()
+	stoppedByHandler := make(chan error, 1)
+	manager.SetErrorHandler(func(error) {
+		stoppedByHandler <- manager.Stop(context.Background())
+	})
 	if err := manager.RegisterSyncHandler(func(context.Context) (map[string]*PeriodTask, error) {
 		close(entered)
 		<-release
@@ -347,10 +351,13 @@ func TestStopWaitsForDirectExecSync(t *testing.T) {
 			t.Fatalf("Exec while stopping returned %v", err)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("Exec did not finish")
+		t.Fatal("Exec deadlocked while its error handler called Stop")
 	}
-	if err := manager.Stop(ctx); err != nil {
+	if err := <-stoppedByHandler; err != nil {
 		t.Fatal(err)
+	}
+	if task.stopped.Load() != 1 {
+		t.Fatal("Stop returned before task cleanup completed")
 	}
 }
 

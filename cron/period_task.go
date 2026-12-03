@@ -436,9 +436,11 @@ func (m *TaskManager) Exec(ctx context.Context) error {
 	}
 	m.active.Add(1)
 	m.mu.Unlock()
-	defer m.active.Done()
 
-	err := m.exec(ctx)
+	err := func() error {
+		defer m.active.Done()
+		return m.exec(ctx)
+	}()
 	m.reportError(err)
 	return err
 }

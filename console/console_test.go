@@ -28,9 +28,70 @@ import (
 	"github.com/FlyTOmeLight/server-go/conf"
 	"github.com/FlyTOmeLight/server-go/constants"
 	serrors "github.com/FlyTOmeLight/server-go/errors"
+	"github.com/FlyTOmeLight/server-go/idempotence"
 	"github.com/FlyTOmeLight/server-go/logger"
+	"github.com/FlyTOmeLight/server-go/middleware"
 	core "github.com/FlyTOmeLight/server-go/pkg"
 )
+
+func TestConsoleOversizedJSONRetainsIdempotentOutcome(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		limit int
+	}{
+		{name: "default store limit", limit: idempotence.DefaultMaxBodyBytes},
+		{name: "store limit above Console limit", limit: 2 * maxConsoleResponseBytes},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store := idempotence.NewWithOptions(idempotence.Options{MaxBodyBytes: test.limit})
+			t.Cleanup(func() { _ = store.Close() })
+			engine := gin.New()
+			engine.Use(serrors.ErrorHandler(&conf.Config{AppCode: 731, RunMode: conf.RunModeRelease}))
+			engine.POST("/example/api/*any", Reverse(nil, 731, engine))
+			calls := 0
+			engine.POST("/example/internal/v1/Create", func(c *core.Context) {
+				c.Set(constants.KeyUserID, "user")
+			}, middleware.Idempotent(store, func(c *core.Context) {
+				calls++
+				c.JSON(http.StatusCreated, strings.Repeat("x", maxConsoleResponseBytes))
+			}))
+			send := func() *httptest.ResponseRecorder {
+				req := httptest.NewRequest(
+					http.MethodPost,
+					"/example/api/v1/Create",
+					strings.NewReader("{}"),
+				)
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Idempotency-Key", "create")
+				recorder := httptest.NewRecorder()
+				engine.ServeHTTP(recorder, req)
+				return recorder
+			}
+			if first := send(); first.Code != http.StatusBadGateway {
+				t.Fatalf("first response status = %d, want 502", first.Code)
+			}
+			retry := send()
+			var result Response
+			if err := json.Unmarshal(retry.Body.Bytes(), &result); err != nil {
+				t.Fatalf(
+					"retry did not return a Console error: status=%d err=%v executions=%d",
+					retry.Code,
+					err,
+					calls,
+				)
+			}
+			if retry.Code != http.StatusOK || result.Error == nil ||
+				result.Error.Code != "IdempotentResponseNotReplayable" || result.Error.StatusCode != 731409 || calls != 1 {
+				t.Fatalf(
+					"unexpected retry: status=%d error=%+v executions=%d",
+					retry.Code,
+					result.Error,
+					calls,
+				)
+			}
+		})
+	}
+}
 
 func TestConsoleProxyCapturesTargetAndAppCode(t *testing.T) {
 	engine := gin.New()

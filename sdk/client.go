@@ -107,7 +107,7 @@ func NewClientWithConfig(config *Config) (*Client, error) {
 	}
 	config = copyConfig(config)
 	client := resty.New().SetBaseURL(config.Endpoint)
-	client.AddRequestMiddleware(func(_ *resty.Client, request *resty.Request) error {
+	requestMiddleware := []resty.RequestMiddleware{func(_ *resty.Client, request *resty.Request) error {
 		ctx := request.Context()
 		if id, ok := ctx.Value(constants.KeyRequestID).(string); ok && id != "" {
 			if _, explicit := requestHeader(request.Header, constants.HeaderRequestID); !explicit {
@@ -120,7 +120,7 @@ func NewClientWithConfig(config *Config) (*Client, error) {
 		}
 		propagator.Inject(ctx, propagation.HeaderCarrier(request.Header))
 		return nil
-	})
+	}}
 
 	if config.ProxyURL != "" {
 		client = client.SetProxy(config.ProxyURL)
@@ -131,6 +131,7 @@ func NewClientWithConfig(config *Config) (*Client, error) {
 			timeout = time.Duration(config.Timeout) * time.Second
 		}
 		client.SetTimeout(timeout)
+		client.SetTransport(timeoutTransport{RoundTripper: client.Transport()})
 	}
 
 	if config.Retry > 0 {
@@ -139,7 +140,7 @@ func NewClientWithConfig(config *Config) (*Client, error) {
 			SetRetryMaxWaitTime(10*time.Second).
 			SetRetryAllowNonIdempotent(true).
 			AddRetryConditions(resty.RetryConditionStatusTooManyRequests, resty.RetryConditionStatus5XX)
-		client.AddRequestMiddleware(func(_ *resty.Client, request *resty.Request) error {
+		requestMiddleware = append(requestMiddleware, func(_ *resty.Client, request *resty.Request) error {
 			// Resty's retry conditions are ORed with the built-in transport checks.
 			if !canRetry(request) {
 				request.SetRetryCount(0)
@@ -147,6 +148,11 @@ func NewClientWithConfig(config *Config) (*Client, error) {
 			return nil
 		})
 	}
+	requestMiddleware = append(requestMiddleware, resty.MiddlewareRequestCreate)
+	if !config.NoTimeout {
+		requestMiddleware = append(requestMiddleware, boundRequestDeadline)
+	}
+	client.SetRequestMiddlewares(requestMiddleware...)
 	if config.Credentials != nil {
 		client = client.SetAuthToken(config.Credentials.APIKey)
 	}

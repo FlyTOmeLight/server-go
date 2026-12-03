@@ -98,6 +98,10 @@ func IdempotentWithStore(store idempotence.Store, next core.HandlerFunc) core.Ha
 					return idempotence.Response{}, lastErr.Err
 				}
 				writer.WriteHeaderNow()
+				if responseTruncated(writer.ResponseWriter) {
+					writer.nonReplayable = true
+					writer.body = nil
+				}
 				return idempotence.Response{
 					Status:        writer.Status(),
 					Header:        writer.header,
@@ -162,6 +166,19 @@ func IdempotentWithStore(store idempotence.Store, next core.HandlerFunc) core.Ha
 		c.Status(response.Status)
 		_, _ = c.Writer.Write(response.Body)
 		c.Abort()
+	}
+}
+
+func responseTruncated(writer http.ResponseWriter) bool {
+	for {
+		if capture, ok := writer.(interface{ ResponseTruncated() bool }); ok && capture.ResponseTruncated() {
+			return true
+		}
+		wrapper, ok := writer.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return false
+		}
+		writer = wrapper.Unwrap()
 	}
 }
 

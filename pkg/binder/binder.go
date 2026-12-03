@@ -31,7 +31,7 @@ func (b *HTTPBinder) Error() error {
 func (b *HTTPBinder) All() *HTTPBinder {
 	// Each source maps into the same request before validating the complete object.
 	// URI values take precedence over query values, which take precedence over the body.
-	if b.context.Request.ContentLength != 0 {
+	if b.context.Request.ContentLength != 0 || b.context.Request.MultipartForm != nil {
 		var err error
 		switch b.context.ContentType() {
 		case binding.MIMEMultipartPOSTForm:

@@ -170,8 +170,9 @@ func Normalize(err error, debug bool) *Error {
 	var e *Error
 	if errors.As(err, &e) && e != nil {
 		message := e.Message
-		if (e.Status == 0 || e.Status >= http.StatusInternalServerError) &&
-			(e.cause != nil || err != e || e.Code == "InternalError") {
+		if e.Status == 0 || e.Status == http.StatusInternalServerError ||
+			(e.Status > http.StatusInternalServerError &&
+				(e.cause != nil || err != e || e.Code == "InternalError")) {
 			message = ErrorInternalError.Error()
 			if debug {
 				message = err.Error()

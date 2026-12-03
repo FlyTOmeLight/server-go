@@ -541,6 +541,61 @@ func TestWatchContinuesAfterPreparePanic(t *testing.T) {
 	}
 }
 
+func TestWatchReportsCommitPanicAfterOtherSubscribersCommit(t *testing.T) {
+	path := configFile(t, "")
+	manager, err := NewManager(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.Subscribe(func(_, next *Config, _ []string) (func(), error) {
+		return func() {
+			if next.AppName == "panics" {
+				panic("subscriber commit failed")
+			}
+		}, nil
+	})
+	committed := make(chan string, 2)
+	manager.Subscribe(func(_, next *Config, _ []string) (func(), error) {
+		return func() {
+			if got := manager.Snapshot().AppName; got != next.AppName {
+				t.Errorf("commit saw snapshot %q, want %q", got, next.AppName)
+			}
+			committed <- next.AppName
+		}, nil
+	})
+	reloadErrors := make(chan error, 1)
+	if err := manager.Watch(t.Context(), func(err error) {
+		select {
+		case reloadErrors <- err:
+		default:
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := manager.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+	for _, name := range []string{"panics", "recovered"} {
+		contents := fmt.Sprintf("AppName=%q\nAppCode=100\nRunMode='release'\n", name)
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if name == "panics" {
+			err := waitForConfigEvent(t, reloadErrors, "commit panic report")
+			if !strings.Contains(err.Error(), "subscriber commit failed") {
+				t.Fatalf("watcher reported %v, want commit panic", err)
+			}
+		}
+		if got := waitForConfigEvent(t, committed, "later subscriber"); got != name {
+			t.Fatalf("later subscriber committed %q, want %q", got, name)
+		}
+	}
+}
+
 func TestWatchConfigMapSymlinkReload(t *testing.T) {
 	dir := t.TempDir()
 	writeVersion := func(version, appName string) {
