@@ -27,6 +27,10 @@ func BearerTokens(tokens map[string]string) core.HandlerFunc {
 		}
 	}
 	return func(c *core.Context) {
+		if hasMultipleHeaderValues(c, "Authorization") {
+			errors.Abort(c, http.StatusUnauthorized, "Unauthorized", "multiple Authorization values")
+			return
+		}
 		value := c.GetHeader("Authorization")
 		if !strings.HasPrefix(value, "Bearer ") {
 			errors.Abort(c, http.StatusUnauthorized, "Unauthorized", "bearer token required")
@@ -42,7 +46,12 @@ func BearerTokens(tokens map[string]string) core.HandlerFunc {
 			errors.Abort(c, http.StatusUnauthorized, "Unauthorized", "invalid bearer token")
 			return
 		}
+		c.Set(constants.KeyTenantID, "")
+		c.Set(constants.KeyProjectID, "")
+		c.Set(constants.KeyUserName, "")
+		c.Set(constants.KeyUserRole, "")
 		c.Set(constants.KeyUserID, credentials[matched].user)
+		c.Set(constants.KeyAuthMode, "Bearer")
 		SyncIdentityToRequestContext(c)
 		c.Next()
 	}

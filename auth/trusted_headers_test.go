@@ -102,30 +102,45 @@ func TestImpersonateRequiresAuthorizedServiceAccount(t *testing.T) {
 	}
 	for _, test := range []struct {
 		name, caller, tenant, user, project string
-		expectedProject, duplicateHeader    string
-		emptyProject                        bool
+		duplicateHeader                     string
+		emptyProject, wantAuthorization     bool
 		status                              int
 	}{
 		{name: "anonymous", tenant: "target-tenant", user: "target-user", status: 401},
-		{name: "ordinary user", caller: "person", tenant: "target-tenant", user: "target-user", status: 403},
+		{name: "ordinary user", caller: "person", tenant: "target-tenant", user: "target-user", wantAuthorization: true, status: 403},
 		{name: "partial target", caller: "service", tenant: "target-tenant", status: 403},
 		{name: "project only", caller: "service", project: "target-project", status: 403},
 		{name: "anonymous with empty project header", emptyProject: true, status: 403},
 		{name: "duplicate tenant", caller: "service", tenant: "target-tenant", user: "target-user", duplicateHeader: constants.HeaderImpersonateTenantID, status: 403},
 		{name: "duplicate user", caller: "service", tenant: "target-tenant", user: "target-user", duplicateHeader: constants.HeaderImpersonateUserID, status: 403},
 		{name: "duplicate project", caller: "service", tenant: "target-tenant", user: "target-user", project: "target-project", duplicateHeader: constants.HeaderImpersonateProjectID, status: 403},
-		{name: "unauthorized target", caller: "service", tenant: "other-tenant", user: "target-user", status: 403},
-		{name: "authorized service without project", caller: "service", tenant: "target-tenant", user: "target-user", expectedProject: "origin-project", status: 200},
-		{name: "authorized service with project", caller: "service", tenant: "target-tenant", user: "target-user", project: "target-project", expectedProject: "target-project", status: 200},
+		{name: "unauthorized target", caller: "service", tenant: "other-tenant", user: "target-user", wantAuthorization: true, status: 403},
+		{name: "unauthorized target project", caller: "service", tenant: "target-tenant", user: "target-user", project: "other-project", wantAuthorization: true, status: 403},
+		{name: "authorized service without project", caller: "service", tenant: "target-tenant", user: "target-user", wantAuthorization: true, status: 200},
+		{name: "authorized service with project", caller: "service", tenant: "target-tenant", user: "target-user", project: "target-project", wantAuthorization: true, status: 200},
+		{name: "authorized service with empty project header", caller: "service", tenant: "target-tenant", user: "target-user", emptyProject: true, wantAuthorization: true, status: 200},
 		{name: "no impersonation", caller: "person", status: 200},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			handler, err := Impersonate(func(c *core.Context, tenantID, userID string) error {
-				if test.duplicateHeader != "" || test.user == "" {
-					t.Error("invalid impersonation reached the authorizer")
+			origin := Identity{
+				TenantID:  "origin-tenant",
+				UserID:    test.caller,
+				ProjectID: "origin-project",
+				UserName:  "caller name",
+				UserRole:  "caller role",
+				AuthMode:  "Bearer",
+			}
+			authorizationCalled := false
+			handler, err := Impersonate(func(c *core.Context, tenantID, userID, projectID string) error {
+				authorizationCalled = true
+				if projectID != test.project {
+					t.Errorf("authorizer received project %q, want %q", projectID, test.project)
 				}
 				if UserID(c) != "service" || tenantID != "target-tenant" || userID != "target-user" {
 					return errors.New("caller may not impersonate this target")
+				}
+				if projectID != "" && projectID != "target-project" {
+					return errors.New("caller may not impersonate within this project")
 				}
 				return nil
 			})
@@ -136,41 +151,32 @@ func TestImpersonateRequiresAuthorizedServiceAccount(t *testing.T) {
 			if test.caller != "" {
 				engine.Use(BearerTokens(map[string]string{"caller-token": test.caller}))
 				engine.Use(func(c *core.Context) {
-					c.Set(constants.KeyProjectID, "origin-project")
-					c.Set(constants.KeyUserName, "caller name")
-					c.Set(constants.KeyUserRole, "caller role")
-					c.Set(constants.KeyTenantID, "origin-tenant")
+					c.Set(constants.KeyProjectID, origin.ProjectID)
+					c.Set(constants.KeyUserName, origin.UserName)
+					c.Set(constants.KeyUserRole, origin.UserRole)
+					c.Set(constants.KeyTenantID, origin.TenantID)
+					SyncIdentityToRequestContext(c)
+					c.Next()
+					if c.IsAborted() {
+						requireRequestIdentity(t, c, origin)
+					}
 				})
 			}
 			engine.Use(handler)
 			engine.GET("/", func(c *core.Context) {
-				if test.user == "" {
-					if UserID(c) != test.caller ||
-						c.GetString(constants.KeyUserName) != "caller name" ||
-						c.GetString(constants.KeyUserRole) != "caller role" {
-						t.Fatal("caller identity changed without impersonation")
-					}
-				} else if UserID(c) != test.user || c.GetString(constants.KeyTenantID) != test.tenant ||
-					c.GetString(constants.KeyProjectID) != test.expectedProject ||
-					c.GetString(constants.KeyImpersonateOriginUserID) != test.caller ||
-					c.GetString(constants.KeyImpersonateOriginProjectID) != "origin-project" {
-					t.Fatal("target or original identity was lost")
-				}
-				if test.user != "" &&
-					(c.GetString(constants.KeyUserName) != "" || c.GetString(constants.KeyUserRole) != "") {
-					t.Fatal("impersonated identity inherited caller metadata")
-				}
+				want := origin
 				if test.user != "" {
-					requireRequestIdentity(t, c, Identity{
+					want = Identity{
 						TenantID:        test.tenant,
 						UserID:          test.user,
-						ProjectID:       test.expectedProject,
+						ProjectID:       test.project,
 						AuthMode:        "Impersonate",
-						OriginTenantID:  "origin-tenant",
-						OriginUserID:    test.caller,
-						OriginProjectID: "origin-project",
-					})
+						OriginTenantID:  origin.TenantID,
+						OriginUserID:    origin.UserID,
+						OriginProjectID: origin.ProjectID,
+					}
 				}
+				requireRequestIdentity(t, c, want)
 				c.Status(http.StatusOK)
 			})
 			req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -189,6 +195,9 @@ func TestImpersonateRequiresAuthorizedServiceAccount(t *testing.T) {
 			engine.ServeHTTP(writer, req)
 			if writer.Code != test.status {
 				t.Fatalf("status = %d, want %d", writer.Code, test.status)
+			}
+			if authorizationCalled != test.wantAuthorization {
+				t.Errorf("authorizer called = %t, want %t", authorizationCalled, test.wantAuthorization)
 			}
 		})
 	}

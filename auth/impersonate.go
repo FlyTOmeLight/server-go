@@ -11,13 +11,17 @@ import (
 )
 
 // Impersonate must follow authentication. authorize must verify that the current
-// caller is a service account allowed to act as the requested tenant and user.
+// caller is a service account allowed to act as the requested tenant and user
+// within the requested project scope. The callback receives an empty projectID
+// when no project is requested and must leave the caller's identity unchanged.
 // Without impersonation headers the authenticated identity is left unchanged.
-// The project header is optional and replaces KeyProjectID when present.
+// Successful impersonation sets KeyProjectID to the target project, or clears
+// it when no project is requested. KeyImpersonateOriginProjectID keeps the
+// original project.
 //
 // For internal service chains that forward an already verified end-user identity,
 // use InternalPropagatedIdentity instead.
-func Impersonate(authorize func(c *core.Context, tenantID, userID string) error) (core.HandlerFunc, error) {
+func Impersonate(authorize func(c *core.Context, tenantID, userID, projectID string) error) (core.HandlerFunc, error) {
 	if authorize == nil {
 		return nil, errors.New("impersonation requires a service account authorizer")
 	}
@@ -57,7 +61,7 @@ func Impersonate(authorize func(c *core.Context, tenantID, userID string) error)
 			)
 			return
 		}
-		if err := authorize(c, tenantID, userID); err != nil {
+		if err := authorize(c, tenantID, userID, projectID); err != nil {
 			serrors.Abort(c, http.StatusForbidden, "AccessDenied", "impersonation is not permitted")
 			return
 		}
@@ -66,11 +70,9 @@ func Impersonate(authorize func(c *core.Context, tenantID, userID string) error)
 		c.Set(constants.KeyImpersonateOriginProjectID, c.GetString(constants.KeyProjectID))
 		c.Set(constants.KeyTenantID, tenantID)
 		c.Set(constants.KeyUserID, userID)
+		c.Set(constants.KeyProjectID, projectID)
 		c.Set(constants.KeyUserName, "")
 		c.Set(constants.KeyUserRole, "")
-		if projectID != "" {
-			c.Set(constants.KeyProjectID, projectID)
-		}
 		c.Set(constants.KeyAuthMode, "Impersonate")
 		SyncIdentityToRequestContext(c)
 		c.Next()
