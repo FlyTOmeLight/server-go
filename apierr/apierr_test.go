@@ -31,10 +31,13 @@ func TestNormalizeRedactsInternalMessages(t *testing.T) {
 		err  error
 		hide bool
 	}{
+		{name: "custom 500", err: NewError(500, "CustomCode", "secret"), hide: true},
+		{name: "unspecified status", err: NewError(0, "CustomCode", "secret"), hide: true},
 		{name: "wrapped unavailable", err: Wrap(NewError(503, "Unavailable", "dependency detail"), "connect"), hide: true},
 		{name: "wrapped unspecified status", err: WithMessage(NewError(0, "Unavailable", ""), "dependency detail"), hide: true},
 		{name: "internal error code", err: NewError(502, "InternalError", "dependency detail"), hide: true},
 		{name: "public unavailable", err: NewError(503, "IdempotenceUnavailable", "controller is not configured"), hide: false},
+		{name: "public overload", err: NewError(503, "ServiceUnavailable", "concurrent request limit reached")},
 		{name: "wrapped client error", err: Wrap(NewError(400, "BadInput", "invalid field"), "request"), hide: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

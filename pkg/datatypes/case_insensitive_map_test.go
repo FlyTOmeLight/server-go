@@ -93,3 +93,22 @@ func TestDeleteWithCanonicalHeaderKey(t *testing.T) {
 	_, ok := m.Lookup("Content-Type")
 	assert.False(t, ok)
 }
+
+func TestLookupAndDeleteMixedCaseKeys(t *testing.T) {
+	m := CaseInsensitiveMap[string]{"FooBar": "first", "fooBar": "second", "": "empty"}
+	value, ok := m.Lookup("foobar")
+	assert.True(t, ok)
+	assert.Equal(t, "first", value)
+	value, ok = m.Lookup("fooBar")
+	assert.True(t, ok)
+	assert.Equal(t, "second", value)
+	m["foobar"] = "lowercase"
+	value, ok = m.Lookup("FOOBAR")
+	assert.True(t, ok)
+	assert.Equal(t, "lowercase", value)
+	m.Delete("FOObar")
+	value, ok = m.Lookup("foobar")
+	assert.False(t, ok)
+	assert.Empty(t, value)
+	assert.Equal(t, CaseInsensitiveMap[string]{"": "empty"}, m)
+}

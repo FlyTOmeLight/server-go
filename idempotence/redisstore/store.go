@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/FlyTOmeLight/server-go/apierr"
 	"github.com/FlyTOmeLight/server-go/idempotence"
 	"github.com/FlyTOmeLight/server-go/logger"
 )
@@ -66,9 +67,10 @@ var (
 )
 
 type redisRecord struct {
-	Owner       string                `json:"owner,omitempty"`
-	Fingerprint [32]byte              `json:"fingerprint"`
-	Response    *idempotence.Response `json:"response,omitempty"`
+	Owner           string                `json:"owner,omitempty"`
+	Fingerprint     [32]byte              `json:"fingerprint"`
+	Response        *idempotence.Response `json:"response,omitempty"`
+	ExecutionFailed bool                  `json:"executionFailed,omitempty"`
 }
 
 // New constructs a store. The caller owns the Redis client's lifecycle.
@@ -149,7 +151,7 @@ func (s *Store) Do(
 			return idempotence.Response{}, idempotence.ErrConflict
 		}
 		if record.Owner == "" {
-			if record.Response == nil {
+			if record.ExecutionFailed || record.Response == nil {
 				return idempotence.Response{}, idempotence.ErrExecutionFailed
 			}
 			if record.Response.NonReplayable {
@@ -179,8 +181,8 @@ func (s *Store) execute(
 	fingerprint [32]byte,
 	execute func() (idempotence.Response, error),
 ) (response idempotence.Response, err error) {
-	// If execute panics, finalize the claim with an ownerless record and no
-	// response. The panic continues to the caller's recovery handler.
+	// A panic leaves an ownerless terminal record and continues to the
+	// caller's recovery handler.
 	record := &redisRecord{Fingerprint: fingerprint}
 	defer func() {
 		finalizeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -188,6 +190,13 @@ func (s *Store) execute(
 		var updated int64
 		var finalizeErr error
 		if record != nil {
+			if record.Response == nil {
+				record.ExecutionFailed = true
+				record.Response = terminalResponse(
+					"IdempotentOutcomeUnknown",
+					idempotence.ErrExecutionFailed,
+				)
+			}
 			data, marshalErr := json.Marshal(record)
 			if marshalErr != nil {
 				err = errors.Join(err, marshalErr)
@@ -216,11 +225,27 @@ func (s *Store) execute(
 	case err != nil || response.Status >= http.StatusBadRequest:
 		record = nil
 	case response.NonReplayable || len(response.Body) > s.opts.MaxBodyBytes:
-		record.Response = &idempotence.Response{NonReplayable: true}
+		record.Response = terminalResponse(
+			"IdempotentResponseNotReplayable",
+			idempotence.ErrResponseNotReplayable,
+		)
+		record.Response.NonReplayable = true
 	default:
 		record.Response = &response
 	}
 	return response, err
+}
+
+// Older replicas replay Response directly and ignore the terminal markers.
+func terminalResponse(code string, err error) *idempotence.Response {
+	body, _ := json.Marshal(apierr.Error{
+		Code: code, Message: err.Error(), Status: http.StatusConflict, StatusCode: http.StatusConflict,
+	})
+	return &idempotence.Response{
+		Status: http.StatusConflict,
+		Header: http.Header{"Content-Type": {"application/json; charset=utf-8"}},
+		Body:   body,
+	}
 }
 
 func (s *Store) redisKey(key idempotence.Key) string {

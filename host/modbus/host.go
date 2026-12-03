@@ -43,7 +43,7 @@ func (h *ModbusHost) Run(ctx context.Context) (result error) {
 	var waiters sync.WaitGroup
 	defer func() {
 		cancel()
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer stopCancel()
 		for i := len(started) - 1; i >= 0; i-- {
 			result = errors.Join(result, started[i].Stop(stopCtx))

@@ -3,16 +3,20 @@ package mongodb
 import (
 	"context"
 	"errors"
+	"sync"
 
-	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 type Module struct {
 	Config *Config
 	Client *DB
+	mu     sync.Mutex
 }
 
 func (m *Module) Initialize(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.Client != nil {
 		return errors.New("mongodb module is already initialized")
 	}
@@ -20,12 +24,12 @@ func (m *Module) Initialize(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if m.Config.InternalQueryExecMaxBlockingSortBytes > 0 {
+	if client.config.InternalQueryExecMaxBlockingSortBytes > 0 {
 		err := client.Database("admin").RunCommand(ctx, bson.D{
 			{Key: "setParameter", Value: 1},
 			{
 				Key:   "internalQueryExecMaxBlockingSortBytes",
-				Value: m.Config.InternalQueryExecMaxBlockingSortBytes,
+				Value: client.config.InternalQueryExecMaxBlockingSortBytes,
 			},
 		}).Err()
 		if err != nil {
@@ -37,6 +41,8 @@ func (m *Module) Initialize(ctx context.Context) error {
 }
 
 func (m *Module) Close(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.Client == nil {
 		return nil
 	}

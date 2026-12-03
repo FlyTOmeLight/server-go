@@ -3,6 +3,7 @@ package binder
 import (
 	"context"
 	stderrors "errors"
+	"io"
 	"maps"
 	"mime/multipart"
 	"net/http"
@@ -21,8 +22,16 @@ const multipartMemory = 8 << 20
 
 type multipartLimitKey struct{}
 
+type boundedMultipartBody struct {
+	io.ReadCloser
+	limit   int64
+	checked bool
+}
+
 // WithMultipartBodyLimit overrides the total multipart body size allowed by
 // Bind(c, dst).All(). A nonpositive limit selects MaxMultipartBytes.
+// All rejects previously parsed forms of unknown size unless it verified the
+// original body against the same or a stricter limit.
 func WithMultipartBodyLimit(request *http.Request, limit int64) *http.Request {
 	return request.WithContext(context.WithValue(request.Context(), multipartLimitKey{}, limit))
 }
@@ -64,10 +73,21 @@ func parseMultipart(request *http.Request) error {
 	if request.ContentLength > limit {
 		return tooLarge()
 	}
+	bounded, _ := request.Body.(*boundedMultipartBody)
+	if request.MultipartForm != nil && request.ContentLength <= 0 &&
+		(bounded == nil || !bounded.checked || bounded.limit > limit) {
+		return tooLarge()
+	}
 	if request.MultipartForm == nil && request.Body != nil {
-		request.Body = http.MaxBytesReader(nil, request.Body, limit)
+		bounded = &boundedMultipartBody{ReadCloser: http.MaxBytesReader(nil, request.Body, limit), limit: limit}
+		request.Body = bounded
 	}
 	err := request.ParseMultipartForm(multipartMemory)
+	if err == nil && bounded != nil && !bounded.checked {
+		// The parser may stop at the final boundary before reading the epilogue.
+		_, err = io.Copy(io.Discard, bounded)
+		bounded.checked = err == nil
+	}
 	var oversized *http.MaxBytesError
 	if stderrors.As(err, &oversized) || stderrors.Is(err, multipart.ErrMessageTooLarge) {
 		return tooLarge()

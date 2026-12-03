@@ -1,6 +1,8 @@
 package compare
 
 import (
+	"math"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -61,4 +63,46 @@ func TestIsIncreasing(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIsIncreasingStartingIndex(t *testing.T) {
+	assert.True(t, IsIncreasing([]int{1, 2, 3}, -1))
+	assert.False(t, IsIncreasing([]int{2, 1, 3}, -1))
+	assert.True(t, IsIncreasing([]int{2, 1, 3}, 1))
+	assert.True(t, IsIncreasing([]int{1, 1}, 2))
+	assert.True(t, IsIncreasing([]int(nil), -1))
+	large := make([]int, 1_000_000)
+	for index := range large {
+		large[index] = index
+	}
+	assert.True(t, IsIncreasing(large, 0))
+}
+
+func TestLessOrdersNumericAndOtherStrings(t *testing.T) {
+	type label string
+	values := []label{"2a", "10", "3", "NaN", "-Inf", "+Inf", "02", "2", "apple"}
+	slices.SortStableFunc(values, func(a, b label) int {
+		if Less(a, b) {
+			return -1
+		}
+		if Less(b, a) {
+			return 1
+		}
+		return 0
+	})
+	assert.Equal(t, []label{"NaN", "-Inf", "02", "2", "3", "10", "+Inf", "2a", "apple"}, values)
+	for _, a := range values {
+		assert.False(t, Less(a, a))
+		for _, b := range values {
+			for _, c := range values {
+				if Less(a, b) && Less(b, c) && !Less(a, c) {
+					t.Fatalf("Less is not transitive for %q, %q, %q", a, b, c)
+				}
+			}
+		}
+	}
+	assert.False(t, Less("2", "02"))
+	assert.False(t, Less("02", "2"))
+	assert.True(t, Less(math.NaN(), 1.0))
+	assert.False(t, Less(1.0, math.NaN()))
 }

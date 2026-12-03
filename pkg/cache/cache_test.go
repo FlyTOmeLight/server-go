@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -162,4 +163,91 @@ func TestCacheConcurrentAccess(t *testing.T) {
 		})
 	}
 	workers.Wait()
+}
+
+func TestCacheEvictsOldestInsertionAtCapacity(t *testing.T) {
+	c := NewCache(NoExpiration, 0, nil)
+	c.MaxEntries = 2
+	c.Set("first", 1, DefaultExpiration)
+	c.Set("second", 2, DefaultExpiration)
+	c.Set("first", 3, DefaultExpiration)
+	require.Equal(t, 2, c.ItemCount())
+	value, found := c.Get("first")
+	require.True(t, found)
+	require.Equal(t, 3, value)
+	c.Set("third", 4, DefaultExpiration)
+	require.Equal(t, map[string]Item{"second": {Object: 2}, "third": {Object: 4}}, c.Items())
+	c.DeleteByPrefix("second")
+	c.Set("fourth", 5, DefaultExpiration)
+	c.Set("fifth", 6, DefaultExpiration)
+	require.Equal(t, map[string]Item{"fourth": {Object: 5}, "fifth": {Object: 6}}, c.Items())
+	c.Flush()
+	c.Set("sixth", 7, DefaultExpiration)
+	require.Equal(t, map[string]Item{"sixth": {Object: 7}}, c.Items())
+}
+
+func TestCacheHasFiniteDefaultCapacity(t *testing.T) {
+	c := NewCache(NoExpiration, 0, nil)
+	for i := range defaultMaxEntries + 1 {
+		c.Set(fmt.Sprint(i), i, DefaultExpiration)
+	}
+	require.Equal(t, defaultMaxEntries, c.ItemCount())
+	_, found := c.Get("0")
+	require.False(t, found)
+}
+
+func TestCacheLookupSharesConcurrentLoads(t *testing.T) {
+	for _, loadErr := range []error{nil, errors.New("temporary failure")} {
+		name := "success"
+		if loadErr != nil {
+			name = "error"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				release := make(chan struct{}, 1)
+				defer close(release)
+				var workers sync.WaitGroup
+				var calls atomic.Int32
+				c := NewCache(NoExpiration, 0, func(key fmt.Stringer) (any, error) {
+					if key.String() == "other" {
+						return "independent", nil
+					}
+					if calls.Add(1) != 1 {
+						return "retried", nil
+					}
+					<-release
+					if loadErr != nil {
+						return nil, loadErr
+					}
+					return "shared", nil
+				})
+				key := &String{Key: "same"}
+				for range 16 {
+					workers.Go(func() {
+						got, err := c.Lookup(key)
+						assert.ErrorIs(t, err, loadErr)
+						if loadErr == nil {
+							assert.Equal(t, "shared", got)
+						}
+					})
+				}
+				synctest.Wait()
+				require.EqualValues(t, 1, calls.Load())
+				got, err := c.Lookup(&String{Key: "other"})
+				require.NoError(t, err)
+				require.Equal(t, "independent", got)
+				release <- struct{}{}
+				workers.Wait()
+				got, err = c.Lookup(key)
+				require.NoError(t, err)
+				if loadErr == nil {
+					require.Equal(t, "shared", got)
+					require.EqualValues(t, 1, calls.Load())
+				} else {
+					require.Equal(t, "retried", got)
+					require.EqualValues(t, 2, calls.Load())
+				}
+			})
+		})
+	}
 }

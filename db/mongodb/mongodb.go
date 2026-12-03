@@ -4,15 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/FlyTOmeLight/server-go/sdk"
 )
@@ -41,20 +40,16 @@ func NewClientWithConfig(ctx context.Context, config *Config) (*DB, error) {
 	if config == nil {
 		return nil, errors.New("mongodb config is nil")
 	}
-	if err := config.check(); err != nil {
-		return nil, err
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	cfg := *config
+	opts, err := cfg.clientOptions()
+	if err != nil {
+		return nil, err
+	}
 
-	conn, err := mongo.Connect(ctx, &options.ClientOptions{
-		Hosts: []string{fmt.Sprintf("%s:%d", config.Host, config.Port)},
-		Auth: &options.Credential{
-			Username: config.User,
-			Password: config.Password,
-		},
-	})
+	conn, err := mongo.Connect(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +58,6 @@ func NewClientWithConfig(ctx context.Context, config *Config) (*DB, error) {
 		return nil, errors.Join(err, disconnectAfterInitFailure(ctx, conn))
 	}
 
-	cfg := *config
 	client := &Client{Client: conn, config: &cfg}
 	client.SetDefaultCollection(cfg.Collection)
 	return client, nil
@@ -92,11 +86,8 @@ func (c *DB) SetDefaultCollection(name string) {
 	c.collectionMu.Unlock()
 }
 
-func (c *DB) GetFindOptions(pageRequest sdk.PagingRequest) (*options.FindOptions, error) {
-	var orders options.FindOptions
-
-	orders.SetLimit(int64(pageRequest.GetPageSize()))
-	orders.SetSkip(int64((pageRequest.GetPageNo() - 1) * pageRequest.GetPageSize()))
+func (c *DB) GetFindOptions(pageRequest sdk.PagingRequest) (*options.FindOptionsBuilder, error) {
+	orders := options.Find().SetLimit(int64(pageRequest.Limit())).SetSkip(int64(pageRequest.Offset()))
 
 	var sort bson.D
 	for _, orderJSON := range pageRequest.Orders {
@@ -110,7 +101,7 @@ func (c *DB) GetFindOptions(pageRequest sdk.PagingRequest) (*options.FindOptions
 		orders.SetSort(sort)
 	}
 
-	return &orders, nil
+	return orders, nil
 }
 
 func parseSortOrder(orderJSON string) (bson.D, error) {
@@ -156,14 +147,16 @@ func parseSortOrder(orderJSON string) (bson.D, error) {
 	return slices.DeleteFunc(sort, func(field bson.E) bool { return field.Value == 0 }), nil
 }
 
-func (c *DB) Transaction(ctx context.Context, fn func(sessionCtx mongo.SessionContext) (any, error)) (
-	any, error,
-) {
+func (c *DB) Transaction(ctx context.Context, fn func(sessionCtx context.Context) (any, error)) (any, error) {
 	session, err := c.StartSession()
 	if err != nil {
 		return nil, err
 	}
-	defer session.EndSession(ctx)
+	defer func() {
+		endCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		session.EndSession(endCtx)
+	}()
 
 	result, err := session.WithTransaction(ctx, fn)
 	if err != nil {

@@ -1,6 +1,7 @@
 package modbus
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -189,6 +190,212 @@ func TestRegisterReadValidationAndBoolEncoding(t *testing.T) {
 	if response := readResponse(t, connection); mbserver.GetException(response) != mbserver.IllegalDataValue {
 		t.Fatalf("malformed read did not return Modbus error: %v", response)
 	}
+}
+
+func TestConcurrentConnectionsReadIndependently(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	service := NewDefaultModbusService("127.0.0.1", 0, registerFunc(
+		func(ctx context.Context, _ uint8, register int) (any, error) {
+			if register == 0 {
+				close(entered)
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return uint16(42 + register), nil
+		},
+	))
+	startTestService(t, service)
+	first := dialTestService(t, service)
+	second := dialTestService(t, service)
+	if _, err := first.Write(readRequest(0).Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first register call did not start")
+	}
+	if _, err := second.Write(readRequest(1).Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if data := readResponse(t, second).GetData(); !bytes.Equal(data, []byte{2, 0, 43}) {
+		t.Fatalf("second connection read %v", data)
+	}
+	close(release)
+	if data := readResponse(t, first).GetData(); !bytes.Equal(data, []byte{2, 0, 42}) {
+		t.Fatalf("first connection read %v", data)
+	}
+}
+
+func TestConnectionLimitAndReadTimeout(t *testing.T) {
+	service := NewDefaultModbusServiceWithOptions(
+		"127.0.0.1", 0,
+		registerFunc(func(context.Context, uint8, int) (any, error) { return uint16(42), nil }),
+		ServiceOptions{MaxConnections: 1, ReadTimeout: 500 * time.Millisecond},
+	)
+	startTestService(t, service)
+	first := dialTestService(t, service)
+	if _, err := first.Write(readRequest(0).Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	readResponse(t, first)
+	if _, err := first.Write(readRequest(0).Bytes()[:mbapHeaderSize+1]); err != nil {
+		t.Fatal(err)
+	}
+	extra := dialTestService(t, service)
+	if _, err := extra.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("extra connection was not closed: %v", err)
+	}
+	if _, err := first.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("partial frame connection was not closed on timeout: %v", err)
+	}
+	replacement := dialTestService(t, service)
+	if _, err := replacement.Write(readRequest(0).Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if response := readResponse(t, replacement); mbserver.GetException(response) != mbserver.Success {
+		t.Fatalf("replacement connection did not get the available slot: %v", response)
+	}
+}
+
+func TestWriteTimeoutClosesConnection(t *testing.T) {
+	service := NewDefaultModbusServiceWithOptions(
+		"127.0.0.1", 0,
+		registerFunc(func(context.Context, uint8, int) (any, error) { return uint16(42), nil }),
+		ServiceOptions{WriteTimeout: 100 * time.Millisecond},
+	)
+	connection, peer := net.Pipe()
+	defer peer.Close()
+	defer connection.Close()
+	done := make(chan struct{})
+	service.workers.Add(1)
+	go func() {
+		defer close(done)
+		service.serveConnection(t.Context(), connection)
+	}()
+	if err := peer.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := peer.Write(readRequest(0).Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	// A net.Pipe write cannot finish until the peer reads, which it does not do.
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("unread response did not time out")
+	}
+	if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("connection remained open after write timeout: %v", err)
+	}
+}
+
+func TestRejectsInvalidMBAPHeaders(t *testing.T) {
+	service := NewDefaultModbusService("127.0.0.1", 0, registerFunc(
+		func(context.Context, uint8, int) (any, error) {
+			t.Error("invalid frame reached the register API")
+			return nil, errors.New("unexpected register call")
+		},
+	))
+	startTestService(t, service)
+	for _, test := range []struct {
+		name     string
+		protocol uint16
+		length   uint16
+	}{
+		{name: "empty body", length: 0},
+		{name: "missing function", length: 1},
+		{name: "over protocol limit", length: 255},
+		{name: "wrong protocol", protocol: 1, length: 6},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			connection := dialTestService(t, service)
+			header := [mbapHeaderSize]byte{}
+			binary.BigEndian.PutUint16(header[2:4], test.protocol)
+			binary.BigEndian.PutUint16(header[4:6], test.length)
+			if _, err := connection.Write(header[:]); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := connection.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+				t.Fatalf("connection did not close on invalid header: %v", err)
+			}
+		})
+	}
+}
+
+func TestRegisterReadRejectsOutOfRangeAndPartialValues(t *testing.T) {
+	service := NewDefaultModbusService("127.0.0.1", 0, registerFunc(
+		func(_ context.Context, _ uint8, address int) (any, error) {
+			switch address {
+			case 10:
+				return int32(0x01020304), nil
+			case 20:
+				return float64(1), nil
+			default:
+				return uint16(42), nil
+			}
+		},
+	))
+	startTestService(t, service)
+	connection := dialTestService(t, service)
+	for _, test := range []struct {
+		name            string
+		register, count uint16
+		exception       mbserver.Exception
+		data            []byte
+	}{
+		{name: "last valid address", register: 65535, count: 1, exception: mbserver.Success, data: []byte{2, 0, 42}},
+		{name: "address overflow", register: 65535, count: 2, exception: mbserver.IllegalDataAddress, data: nil},
+		{name: "short int32", register: 10, count: 1, exception: mbserver.IllegalDataAddress, data: nil},
+		{name: "complete int32", register: 10, count: 2, exception: mbserver.Success, data: []byte{4, 1, 2, 3, 4}},
+		{name: "short float64 after uint16", register: 19, count: 4, exception: mbserver.IllegalDataAddress, data: nil},
+		{name: "complete float64", register: 20, count: 4, exception: mbserver.Success, data: []byte{8, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := readRequest(test.register)
+			mbserver.SetDataWithRegisterAndNumber(request, test.register, test.count)
+			if _, err := connection.Write(request.Bytes()); err != nil {
+				t.Fatal(err)
+			}
+			response := readResponse(t, connection)
+			if exception := mbserver.GetException(response); exception != test.exception {
+				t.Fatalf("exception = %v, want %v", exception, test.exception)
+			}
+			if test.data != nil && !bytes.Equal(response.GetData(), test.data) {
+				t.Fatalf("data = %v, want %v", response.GetData(), test.data)
+			}
+		})
+	}
+}
+
+func startTestService(t *testing.T, service *DefaultModbusService) {
+	t.Helper()
+	if err := service.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := service.Stop(ctx); err != nil {
+			t.Errorf("stop test service: %v", err)
+		}
+	})
+}
+
+func dialTestService(t *testing.T, service *DefaultModbusService) net.Conn {
+	t.Helper()
+	connection, err := net.DialTimeout("tcp", service.ListenAddress(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = connection.Close() })
+	if err := connection.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	return connection
 }
 
 func readRequest(register uint16) *mbserver.TCPFrame {

@@ -3,6 +3,7 @@ package sdk
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -18,6 +19,37 @@ import (
 
 	"github.com/FlyTOmeLight/server-go/constants"
 )
+
+func TestClientTimeoutBoundsStreamingResponseWithLongerParentDeadline(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			http.Redirect(w, r, "/stream", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	client, err := NewClientWithConfig(&Config{Endpoint: server.URL, Timeout: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	response, err := client.R().SetContext(ctx).SetResponseDoNotParse(true).Get("/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode() != http.StatusOK {
+		t.Fatalf("status = %d, want 200", response.StatusCode())
+	}
+	if _, err := io.ReadAll(response.Body); !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		t.Fatalf("stream read error = %v, parent context error = %v", err, ctx.Err())
+	}
+}
 
 func TestClonePreservesSettingsAndResourceOwnership(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

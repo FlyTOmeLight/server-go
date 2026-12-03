@@ -238,12 +238,15 @@ func TestAllMultipartEnforcesBodyLimit(t *testing.T) {
 		size     int
 		limit    int64
 		chunked  bool
+		preparse bool
 		wantCode int
 	}{
 		{name: "declared length", size: MaxMultipartBytes, wantCode: http.StatusRequestEntityTooLarge},
 		{name: "unknown length", size: MaxMultipartBytes, chunked: true, wantCode: http.StatusRequestEntityTooLarge},
 		{name: "custom limit rejects", size: 2048, limit: 1024, chunked: true, wantCode: http.StatusRequestEntityTooLarge},
 		{name: "within custom limit", size: 2048, limit: 4096, chunked: true, wantCode: http.StatusNoContent},
+		{name: "preparsed unknown length", size: 2048, limit: 1024, chunked: true, preparse: true, wantCode: http.StatusRequestEntityTooLarge},
+		{name: "preparsed declared length", size: 2048, limit: 4096, preparse: true, wantCode: http.StatusNoContent},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var parts bytes.Buffer
@@ -269,6 +272,16 @@ func TestAllMultipartEnforcesBodyLimit(t *testing.T) {
 				req.ContentLength = int64(len(header) + test.size + parts.Len())
 			}
 			req.Header.Set("Content-Type", form.FormDataContentType())
+			if test.preparse {
+				if err := req.ParseMultipartForm(4096); err != nil {
+					t.Fatal(err)
+				}
+			}
+			defer func() {
+				if req.MultipartForm != nil {
+					_ = req.MultipartForm.RemoveAll()
+				}
+			}()
 			req = WithMultipartBodyLimit(req, test.limit)
 			engine := gin.New()
 			engine.POST("/", func(c *core.Context) {
@@ -281,6 +294,9 @@ func TestAllMultipartEnforcesBodyLimit(t *testing.T) {
 				}
 				if request.File.Size != int64(test.size) {
 					t.Fatalf("parsed file size = %d, want %d", request.File.Size, test.size)
+				}
+				if err := Bind(c, &request).All().Error(); err != nil {
+					t.Fatalf("repeat bind rejected the verified multipart body: %v", err)
 				}
 				c.Status(http.StatusNoContent)
 			})

@@ -120,11 +120,16 @@ func Run[T any](ctx context.Context, options Options, build func(context.Context
 	}
 	defer func() {
 		result = errors.Join(result, stopWatching())
-		stopCtx, cancelStop := context.WithTimeout(context.WithoutCancel(ctx), options.CloseTimeout)
-		defer cancelStop()
+		cleanupCtx := context.WithoutCancel(ctx)
+		// Only time spent stopping services consumes their shared budget.
+		stopBudget := options.CloseTimeout
 		for _, v := range slices.Backward(r.cleanup) {
 			if v.service {
+				stopCtx, cancel := context.WithTimeout(cleanupCtx, stopBudget)
+				deadline, _ := stopCtx.Deadline()
 				err, stopped := lifecycle.Stop(stopCtx, options.CloseTimeout, v.release)
+				stopBudget = time.Until(deadline)
+				cancel()
 				result = errors.Join(result, err)
 				if !stopped {
 					_ = log.Sync()
@@ -132,7 +137,7 @@ func Run[T any](ctx context.Context, options Options, build func(context.Context
 				}
 				continue
 			}
-			closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), options.CloseTimeout)
+			closeCtx, cancel := context.WithTimeout(cleanupCtx, options.CloseTimeout)
 			result = errors.Join(result, v.release(closeCtx))
 			cancel()
 		}

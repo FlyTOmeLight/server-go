@@ -36,6 +36,8 @@ func (w *captureWriter) Header() http.Header { return w.header }
 
 func (w *captureWriter) Unwrap() http.ResponseWriter { return w.target }
 
+func (w *captureWriter) ResponseTruncated() bool { return w.oversized }
+
 func (w *captureWriter) CloseNotify() <-chan bool { return w.target.CloseNotify() }
 
 func (w *captureWriter) WriteHeader(status int) {
@@ -64,7 +66,8 @@ func (w *captureWriter) Write(p []byte) (int, error) {
 		return w.target.Write(p)
 	}
 	if !w.fits(len(p)) {
-		return 0, errConsoleResponseTooLarge
+		// Console reports overflow after the inner handler and its middleware finish.
+		return len(p), nil
 	}
 	return w.body.Write(p)
 }
@@ -75,12 +78,15 @@ func (w *captureWriter) WriteString(s string) (int, error) {
 		return w.target.WriteString(s)
 	}
 	if !w.fits(len(s)) {
-		return 0, errConsoleResponseTooLarge
+		return len(s), nil
 	}
 	return w.body.WriteString(s)
 }
 
 func (w *captureWriter) fits(size int) bool {
+	if w.oversized {
+		return false
+	}
 	if size > maxConsoleResponseBytes-w.body.Len() {
 		w.oversized = true
 		w.body = bytes.Buffer{}

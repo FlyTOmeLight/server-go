@@ -33,6 +33,64 @@ func (m *lifecycleModule) Initialize(context.Context) error { return nil }
 
 func (m *lifecycleModule) Close(context.Context) error { m.closed.Store(true); return nil }
 
+type slowCloseModule struct {
+	lifecycleModule
+	delay time.Duration
+}
+
+func (m *slowCloseModule) Close(ctx context.Context) error {
+	timer := time.NewTimer(m.delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return m.lifecycleModule.Close(ctx)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestRunRollbackExcludesModuleCloseFromServiceStopBudget(t *testing.T) {
+	options := testOptions(t)
+	const timeout = 250 * time.Millisecond
+	options.CloseTimeout = timeout
+	dependency := &lifecycleModule{}
+	first := &slowCloseModule{delay: 3 * timeout / 5}
+	second := &slowCloseModule{delay: 3 * timeout / 5}
+	var budget time.Duration
+	service := &lifecycleService{
+		stop: func(ctx context.Context) error {
+			if !first.closed.Load() || !second.closed.Load() || dependency.closed.Load() {
+				t.Error("service stopped out of rollback order")
+			}
+			deadline, _ := ctx.Deadline()
+			budget = time.Until(deadline)
+			return ctx.Err()
+		},
+	}
+	buildFailure := errors.New("build failed after initialization")
+	err := Run(t.Context(), options, func(ctx context.Context, runtime *Runtime, _ *struct{}) error {
+		if err := runtime.Initialize(ctx, dependency); err != nil {
+			return err
+		}
+		if err := runtime.AddService(service); err != nil {
+			return err
+		}
+		if err := runtime.Initialize(ctx, first); err != nil {
+			return err
+		}
+		if err := runtime.Initialize(ctx, second); err != nil {
+			return err
+		}
+		return buildFailure
+	})
+	if !errors.Is(err, buildFailure) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("rollback returned %v, want only the build error", err)
+	}
+	if budget < 4*timeout/5 || budget > timeout || !dependency.closed.Load() {
+		t.Fatalf("service stop budget = %v, dependency closed = %v", budget, dependency.closed.Load())
+	}
+}
+
 func TestRunCloseTimeoutBoundsHTTPDrainAndServiceStop(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
