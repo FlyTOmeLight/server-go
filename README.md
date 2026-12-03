@@ -33,7 +33,7 @@ curl http://127.0.0.1:8080/hello
 
 ```sh
 go mod init github.com/your-org/your-service
-go get github.com/FlyTOmeLight/server-go@v0.18.1
+go get github.com/FlyTOmeLight/server-go@v0.19.0
 go mod tidy
 go run ./cmd/server
 ```
@@ -55,7 +55,7 @@ go mod tidy
 go build ./cmd/server ./cmd/cli
 ```
 
-生成器使用 HelloWorld 模板，并引用发布版框架 v0.18.1。按项目需求调整配置，API 文档可通过示例 Makefile 的 `doc` 目标重新生成。
+生成器使用 HelloWorld 模板，并引用发布版框架 v0.19.0。按项目需求调整配置，API 文档可通过示例 Makefile 的 `doc` 目标重新生成。
 
 ## 可运行示例
 
@@ -74,7 +74,7 @@ go build ./cmd/server ./cmd/cli
 
 ## 包总览
 
-以下能力对应当前分支。使用已发布版本升级前，参照 [v0.19.0 (Unreleased) 迁移指南](docs/migration-v0.19.md) 核对接口和配置变化。
+以下能力对应当前版本（`v0.19.0`）。从旧版本升级前，参照 [v0.19.0 迁移指南](docs/migration-v0.19.md) 核对接口和配置变化。
 
 | 包 | 职责与核心能力 |
 | --- | --- |
@@ -203,9 +203,11 @@ make check-fast  # 版本一致性、全模块 tidy -diff/测试/格式/vet、�
 - **依赖基线**：Go `1.27.0`；Kubernetes 组件固定使用 `v0.37.1` 与配套 `kube-openapi`（`v0.0.0-20260721132016-d427ff9ee9ad`），避免 schema v6 类型不一致。
 - **发布规则**：影响调用方的修复或功能合入 `main` 后打版本标签（兼容修复升 patch，新增能力或 `v0.x` 不兼容调整升 minor 并附迁移说明）；不重写既有标签，每次发版前必须同步检查并更新 [README.md](README.md) 与 [docs/integration-guide.md](docs/integration-guide.md)（能力清单、接入示例、配置边界与发布说明），同时更新示例依赖与 `scripts/gen_code.py`（版本号一致由 `scripts/check.py` 自动校验）。
 
-## v0.19.0 (Unreleased)
+## v0.19.0
 
-升级时核对幂等 409 响应、代理授权回调、诊断端口、启动与关停预算、SDK 默认超时、数据库连接和时间编码。接口替换与存量配置处理见 [v0.19.0 迁移指南](docs/migration-v0.19.md)。
+- **安全边界、HTTP 防护与幂等状态机（含迁移提示）**：将 Redis 幂等拆出独立子包 `idempotence/redisstore`（`app` 不再传递依赖 `go-redis`），修复超大响应/panic 重放与滚动升级 409 兼容，`ErrorIdempotentParameterMismatch` 统一为 HTTP 409；`auth.Impersonate` 授权回调纳入 `projectID` 且缺省清空 `KeyProjectID`，`auth.BearerTokens` 拒绝多值头并清理残留身份键；`release` 模式下无 `AdminListen` 禁止暴露 `pprof`；`console` 改为同引擎进程内分发并限制 8 MiB 响应/解压；限流改为表满 LRU 淘汰，健康检查加判空与 singleflight，multipart 限流 32 MiB 并在 `HTTPHost` 链首自动清理临时文件。
+- **运行时生命周期、配置、日志、Cron 与 SDK/CLI（含迁移提示）**：`app.Options.CloseTimeout` 透传至 `HTTPHost`，`Runtime` 在 `build` 后冻结，模块与服务回滚预算独立记账；`conf.Manager` 拆分订阅锁与重载序列锁消除回调死锁并隔离 `Watch`/`commit` panic；`logger.Logger.Close() error` 对齐 `io.Closer` 且关闭后防重开文件；`cron.TaskManager` 增加防重入、panic 恢复与异步错误通知消除 `Stop` 自死锁；`sdk.Client` 私有化 `*resty.Client` 并设默认 30s 超时（支持 `NoTimeout`）、移除 AKSK 与 `internalsdk` 必败占位接口。
+- **数据层、基础设施与工程基线（含迁移提示）**：`db/mongodb` 升级至 `mongo-driver/v2`、`Time` 改为值接收者并保持 int64 纳秒写入；MySQL/ClickHouse 在启动 `ctx` 内探测并透传 `ServerVersion`；SQLite 内存库默认单连接、文件库默认 WAL+`busy_timeout`，`db/gaussdb` 补齐 SQLSTATE 错误映射，`AIBaseDialector` 转发 `Apply`/`Translate`，`db/migrate` 支持 MySQL 多语句拆分与只读 `Status()`；`redis` 校验 `Addrs` 并默认开启 `ContextTimeoutEnabled`；`pkg/modbus` 加连接上限、读写超时与停机关闭活跃连接；移除 `pkg/safety`、`pkg/utils`、`pkg/path.go` 与达梦死代码；`scripts/check.py` 升级为动态全包 `-race` 与全模块 `go mod tidy -diff`。详细接口替换与存量配置处理见 [v0.19.0 迁移指南](docs/migration-v0.19.md)。
 
 ## v0.18.1
 

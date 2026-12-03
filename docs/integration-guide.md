@@ -3,7 +3,7 @@
 本文档面向接入 `github.com/FlyTOmeLight/server-go` 的业务服务，串联**工程创建、生产配置、生命周期装配、中间件顺序、全栈能力复用及 Kubernetes 上线规范**，避免各项目重复造轮子。
 
 - 框架能力总览与版本记录见 [README](../README.md)
-- 下文示例对应当前分支，发布依赖仍为 v0.18.1。升级步骤见 [v0.19.0 (Unreleased) 迁移指南](migration-v0.19.md)
+- 下文示例对应 `v0.19.0`。从旧版本升级步骤见 [v0.19.0 迁移指南](migration-v0.19.md)
 - 目录职责、分层规范、SDK 与 Swagger 约定见 [Go 项目组织约定](go-project-layout.md)
 - 配置占位符与加解密细则见 [conf 占位符文档](../conf/README.md)
 - 数据库事务与死锁重试语义见 [db 事务文档](../db/README.md)
