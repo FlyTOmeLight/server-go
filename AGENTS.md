@@ -15,7 +15,8 @@
 - 框架根模块只放跨项目复用的能力。业务项目使用自己的 module path，把领域逻辑放在自己的 `internal/` 中，通过发布版本引用本框架。
 - 当前工作树使用 `app.Run(ctx, options, build)` 统一创建配置与日志、监听配置、运行 HTTP 和清理资源。业务声明类型化配置，由 `app.Run` 按字段名一次解析后传给装配函数；同名 key 无需 tag，异名映射才使用 `mapstructure` tag。业务装配通过 `runtime.Initialize` 初始化资源，通过 `runtime.AddService` 交付服务；构造函数清理尚未交付的部分资源。可组合服务放在与 `cmd` 同级的公开 `service/`，私有业务留在 `internal/`。底层 `server.NewBootstrap` 负责失败回滚与逆序关闭，`host.NewHTTPHost` 装配 `host.Service`。`RegisterRoutes` 只安装路由，`Start(ctx)` 启动所属任务，`Stop(ctx)` 取消并等待任务。进程入口处理信号和退出码；`app.Run` 接管资源清理。应用入口从 v0.5.0 开始提供，正式消费使用发布版本。
 - 配置使用 `conf.Manager` 实例和独立快照；应用入口一次解析业务配置结构体，装配代码使用类型化字段，资源通过构造函数注入。配置路径、占位符和动态更新范围见 [conf/README.md](conf/README.md)。
-- HTTP 类型优先使用 `pkg/gin.go` 定义的 `core.Engine`、`core.Router`、`core.RouterGroup`、`core.Context`、`core.HandlerFunc` 和 `core.H`，使用 `core.NewEngine()` 创建引擎、`core.CreateTestContext(w)` 创建测试上下文。需要框架未封装的 Gin API 时可直接使用 Gin。
+- 从 v0.19.2 起，在 `app.Run` 的 `build` 中调用 `runtime.RegisterHealthCheck` 注册 `/readyz` 依赖检查。检查应响应传入的 context，停机摘流由 `HTTPHost` 管理。
+- HTTP 类型优先使用 `pkg/gin.go` 定义的 `core.Engine`、`core.Router`、`core.RouterGroup`、`core.Context`、`core.HandlerFunc`、`core.ResponseWriter` 和 `core.H`。使用 `core.NewEngine()` 创建引擎、`core.CreateTestContext(w)` 创建测试上下文，测试可用 `core.SetMode(core.TestMode)` 设置进程模式。需要框架未封装的 Gin API 时可直接使用 Gin。
 - HTTP 参数、响应和错误沿用框架现有契约。修改前检查 `pkg/gin.go`、`response.go`、`errors/errors.go` 及相关 SDK 调用方。
 - `binder.Bind(c, &req).All()` 和 `.MultiForm()` 对 multipart 请求体默认限制 32 MiB，超限返回 HTTP 413。需要调整时，在绑定前用 `binder.WithMultipartBodyLimit` 设置请求级上限。
 - SDK 请求的必填、长度、范围、枚举和格式校验优先使用 `binding` struct tag，通过 binder 返回参数错误；按输入来源声明 `json`、`form`、`uri` 标签。优先复用 validator 内置规则与 `pkg/binder`，跨项目通用且已有实际用例的规则才沉淀到框架；权限、存在性和业务状态判断留在业务层。

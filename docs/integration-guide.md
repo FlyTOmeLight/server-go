@@ -3,7 +3,7 @@
 本文档面向接入 `github.com/FlyTOmeLight/server-go` 的业务服务，串联**工程创建、生产配置、生命周期装配、中间件顺序、全栈能力复用及 Kubernetes 上线规范**，避免各项目重复造轮子。
 
 - 框架能力总览与版本记录见 [README](../README.md)
-- 下文示例对应 `v0.19.1`。从 v0.19.0 之前的版本升级时，见 [v0.19.0 迁移指南](migration-v0.19.md)
+- 下文示例对应 `v0.19.2`。从 v0.19.0 之前的版本升级时，见 [v0.19.0 迁移指南](migration-v0.19.md)
 - 目录职责、分层规范、SDK 与 Swagger 约定见 [Go 项目组织约定](go-project-layout.md)
 - 配置占位符与加解密细则见 [conf 占位符文档](../conf/README.md)
 - 数据库事务与死锁重试语义见 [db 事务文档](../db/README.md)
@@ -16,9 +16,10 @@
 
 | 业务需求 | 直接复用的框架包 | 核心入口 / 能力 |
 | --- | --- | --- |
-| 应用总控启动、配置热更新监听与优雅停机 | `app` / 根包 `server` | `app.Run`、`app.Runtime`、`server.NewBootstrap`、`server.Module` |
+| 应用总控启动、配置热更新监听与优雅停机 | `app` / 根包 `server` | `app.Run`、`app.Runtime.RegisterHealthCheck`、`server.NewBootstrap`、`server.Module` |
 | 分环境 TOML 加载、环境变量/文件/密文占位符、防抖监听 | `conf` | `conf.Manager`、`Load`、`Watch`（支持 K8s `..data`）、`EncryptSecret` |
 | HTTP 托管、健康探针、管理端口分离、TLS/mTLS、H2C | `host` / `httpintegration` | `HTTPHost`、`RegisterHealthCheck`、`AdminListen`、`InstallWithAuth`、`InstallDiagnostics` |
+| 自定义响应包装与测试模式 | `pkg`（`core`） | `core.ResponseWriter`、`core.SetMode`、`core.DebugMode`、`core.ReleaseMode`、`core.TestMode` |
 | 网关可信头、Bearer Token、标准 `net/http` 鉴权接入、内部透传、代理 | `auth` / `middleware` | `TrustedIdentityHeaders`、`BearerTokens`、`HTTPAuthorization`、`InternalPropagatedIdentity`、`Impersonate`、`auth.IdentityFromContext` |
 | CORS、安全响应头、限流、并发上限、请求超时、请求体限制 | `middleware` | `CORS`、`SecurityHeaders`、`RateLimit`、`MaxInFlight`、`RequestTimeout`、`MaxBodyBytes` |
 | POST 写接口防止重复执行 | `idempotence` / `idempotence/redisstore` / `middleware` | `idempotence.NewWithOptions`、`redisstore.New`、`middleware.Idempotent`、`middleware.IdempotentWithStore` |
@@ -248,6 +249,13 @@ func Build(ctx context.Context, runtime *app.Runtime, cfg *Config) error {
 	if err := runtime.Initialize(ctx, database, cacheRedis); err != nil {
 		return err
 	}
+	sqlDB, err := database.DB.DB()
+	if err != nil {
+		return err
+	}
+	if err := runtime.RegisterHealthCheck("postgres", sqlDB.PingContext); err != nil {
+		return err
+	}
 
 	// 启动期版本化 SQL/Go 迁移（替代裸 GORM AutoMigrate）
 	migrations, err := migrate.LoadFS(migrationFS, "migrations")
@@ -329,7 +337,7 @@ func SetupHTTP(engine *core.Engine, cfg *conf.Config) error {
 - **自定义 Prometheus 注册表 vs `AdminListen`**：
   - 若使用全局 `prometheus.DefaultRegisterer`（如上例 `httpMetrics`），需导入 `_ "github.com/FlyTOmeLight/server-go/metrics"`（或 `_ "github.com/FlyTOmeLight/server-go/httpintegration/all"`）并设置 `MetricsEnable = true`；启用 `AdminListen` 后 `/metrics` 自动仅在管理端口暴露，不暴露在公网业务端口。
   - 若使用完全隔离的 `reg := metrics.NewRegistry()` 且不启用 `AdminListen`，请将配置中 `MetricsEnable = false`，然后手工挂载 `engine.GET("/metrics", metrics.HandlerFor(reg))`（避免与 `httpintegration.InstallDiagnostics` 冲突）。
-- **自定义 `/readyz` 依赖检查**：`h.RegisterHealthCheck("postgres", checkFn)` 位于 `*host.HTTPHost`。若需在 `app.Run` 之外显式挂自定义就绪探针，可按 `conf.NewManager` + `logger.NewLogger` + `server.NewBootstrap` + `host.NewHTTPHost` 装配后在 `h.Run(ctx)` 前调用 `h.RegisterHealthCheck`。
+- **自定义 `/readyz` 依赖检查**。在 `app.Run` 的 `build` 中调用 `runtime.RegisterHealthCheck("postgres", checkFn)`。检查函数应响应传入的 context。同名检查以后一次注册为准，空白名称、空函数或在 `build` 返回后注册都会返回错误。依赖检查失败时 `/readyz` 返回 HTTP 503。停机进入 `PreStopDelay` 时，`HTTPHost` 直接让 `/readyz` 返回 HTTP 503。手动装配 `HTTPHost` 时可调用 `h.RegisterHealthCheck`。
 
 ---
 
@@ -518,7 +526,7 @@ terminationGracePeriodSeconds: 30
 - [ ] `go.mod` 中无指向本地相对路径的 `replace`，引用的 `github.com/FlyTOmeLight/server-go` 为正式发布标签
 - [ ] 需要 SQLite 的二进制保留 `CGO_ENABLED=1`，无 SQLite 服务使用 `CGO_ENABLED=0` 构建
 - [ ] 配置文件中的密码、私钥等通过 `${secret:...}` / `${env:...}` / `${file:...}` 注入，环境变量 `SERVER_SECRET_KEY` 已随 Secret 部署
-- [ ] K8s `livenessProbe` 指向 `/livez`，`readinessProbe` 指向 `/readyz`（需要外部强依赖就绪判断时已注册 `HTTPHost.RegisterHealthCheck`）
+- [ ] K8s `livenessProbe` 指向 `/livez`，`readinessProbe` 指向 `/readyz`，在 `build` 中用 `runtime.RegisterHealthCheck` 注册需要纳入就绪判断的依赖
 - [ ] 需要跨副本防重的写接口已使用 `middleware.IdempotentWithStore`，在完成本次授权后调用。`LockTTL` 覆盖处理和 Redis 写回
 - [ ] 数据库变更已接入 `db/migrate`，多实例场景确保仅由单一迁移任务/所有者执行 `Up`
 - [ ] 后台业务均通过 `c.Request.Context()` 传递取消与链路上下文，无跨请求引用 `*core.Context`

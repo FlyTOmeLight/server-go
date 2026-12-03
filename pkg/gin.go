@@ -16,8 +16,21 @@ type Context = gin.Context
 
 type HandlerFunc = gin.HandlerFunc
 
+type ResponseWriter = gin.ResponseWriter
+
 // H is a map used for structured HTTP responses.
 type H = gin.H
+
+const (
+	DebugMode   = gin.DebugMode
+	ReleaseMode = gin.ReleaseMode
+	TestMode    = gin.TestMode
+)
+
+// SetMode sets the process-wide Gin mode.
+func SetMode(value string) {
+	gin.SetMode(value)
+}
 
 // NewEngine creates an HTTP engine without default middleware.
 func NewEngine() *Engine {

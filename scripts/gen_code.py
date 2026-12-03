@@ -125,7 +125,7 @@ class MultiModuleGenerator:
         os.remove(f"{file_path}/go.sum")
         # 重写go.mod
         go_mod_content = (f"module {go_mod}\n\ngo 1.27.0\n\nrequire (\n"
-                          "\tgithub.com/FlyTOmeLight/server-go v0.19.1\n"
+                          "\tgithub.com/FlyTOmeLight/server-go v0.19.2\n"
                           "\tgithub.com/creasty/defaults v1.11.0\n"
                           "\tgithub.com/spf13/cobra v1.10.2\n"
                           "\tresty.dev/v3 v3.0.0-rc.4\n"

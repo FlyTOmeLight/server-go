@@ -3,7 +3,7 @@ module github.com/FlyTOmeLight/server-go/examples/example-service1
 go 1.27.0
 
 require (
-	github.com/FlyTOmeLight/server-go v0.19.1
+	github.com/FlyTOmeLight/server-go v0.19.2
 	github.com/creasty/defaults v1.11.0
 	github.com/jinzhu/copier v0.3.5
 	github.com/spf13/cobra v1.10.2

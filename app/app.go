@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/FlyTOmeLight/server-go/host"
 	"github.com/FlyTOmeLight/server-go/internal/lifecycle"
 	"github.com/FlyTOmeLight/server-go/logger"
+	"github.com/FlyTOmeLight/server-go/middleware"
 )
 
 type Options struct {
@@ -25,14 +27,15 @@ type Options struct {
 }
 
 // Runtime is available during assembly. Run owns Config, Log, initialized modules
-// and added services. Register modules and services synchronously during build.
+// and added services. Register modules, services and health checks synchronously during build.
 // Assembly must not start tasks using its initialization context.
 type Runtime struct {
-	Config   *conf.Manager
-	Log      *logger.Logger
-	services []host.Service
-	cleanup  []cleanupOperation
-	frozen   atomic.Bool
+	Config       *conf.Manager
+	Log          *logger.Logger
+	services     []host.Service
+	healthChecks []healthCheckEntry
+	cleanup      []cleanupOperation
+	frozen       atomic.Bool
 }
 
 var errRuntimeFrozen = errors.New("application build has finished: runtime is frozen")
@@ -40,6 +43,11 @@ var errRuntimeFrozen = errors.New("application build has finished: runtime is fr
 type cleanupOperation struct {
 	release func(context.Context) error
 	service bool
+}
+
+type healthCheckEntry struct {
+	name  string
+	check middleware.HealthCheck
 }
 
 // Initialize transfers module ownership to Run, including failed rollback cleanup.
@@ -66,6 +74,22 @@ func (r *Runtime) AddService(service host.Service) error {
 	owned := &ownedService{Service: service, stopper: lifecycle.NewStopper(service.Stop)}
 	r.services = append(r.services, owned)
 	r.cleanup = append(r.cleanup, cleanupOperation{release: owned.Stop, service: true})
+	return nil
+}
+
+// RegisterHealthCheck adds a dependency check to /readyz during build.
+// Registering the same name again replaces the previous check.
+func (r *Runtime) RegisterHealthCheck(name string, check middleware.HealthCheck) error {
+	if r.frozen.Load() {
+		return errRuntimeFrozen
+	}
+	if strings.TrimSpace(name) == "" {
+		return errors.New("health check name is blank")
+	}
+	if check == nil {
+		return fmt.Errorf("health check %q is nil", name)
+	}
+	r.healthChecks = append(r.healthChecks, healthCheckEntry{name: name, check: check})
 	return nil
 }
 
@@ -172,6 +196,9 @@ func Run[T any](ctx context.Context, options Options, build func(context.Context
 		return err
 	}
 	r.cleanup = append(r.cleanup, cleanupOperation{release: func(context.Context) error { return h.Close() }})
+	for _, entry := range r.healthChecks {
+		h.RegisterHealthCheck(entry.name, entry.check)
+	}
 	if err := r.Config.Watch(
 		runCtx,
 		func(err error) { logger.Errorf(runCtx, "reload configuration: %v", err) },

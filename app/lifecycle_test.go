@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -91,7 +92,8 @@ func TestRunRollbackExcludesModuleCloseFromServiceStopBudget(t *testing.T) {
 	}
 }
 
-func TestRunCloseTimeoutBoundsHTTPDrainAndServiceStop(t *testing.T) {
+func testListeningOptions(t *testing.T, httpConfig string) (Options, string) {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -105,10 +107,102 @@ func TestRunCloseTimeoutBoundsHTTPDrainAndServiceStop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	config = []byte(strings.Replace(string(config), "127.0.0.1:0", address, 1))
-	if err := os.WriteFile(options.ConfigPath, config, 0o600); err != nil {
+	configured := strings.Replace(string(config), "127.0.0.1:0", address, 1) + httpConfig
+	if err := os.WriteFile(options.ConfigPath, []byte(configured), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return options, address
+}
+
+func TestRunReadinessChecks(t *testing.T) {
+	options, address := testListeningOptions(t, "PreStopDelay = 500\n")
+	testCtx, stopTest := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopTest()
+	ctx, cancel := context.WithCancel(testCtx)
+	done := make(chan error, 1)
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("Run returned %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Error("Run did not stop")
+		}
+	})
+
+	unavailable := errors.New("db unavailable")
+	var dbFailed atomic.Bool
+	go func() {
+		done <- Run(ctx, options, func(_ context.Context, runtime *Runtime, _ *struct{}) error {
+			if err := runtime.RegisterHealthCheck("db", func(context.Context) error { return unavailable }); err != nil {
+				return err
+			}
+			return runtime.RegisterHealthCheck("db", func(context.Context) error {
+				if dbFailed.Load() {
+					return unavailable
+				}
+				return nil
+			})
+		})
+	}()
+
+	client := &http.Client{Timeout: time.Second}
+	defer client.CloseIdleConnections()
+	waitReady := func(wantCode int, wantBody string) {
+		t.Helper()
+		request, err := http.NewRequestWithContext(testCtx, http.MethodGet, "http://"+address+"/readyz", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			response, requestErr := client.Do(request)
+			var code int
+			var body []byte
+			if requestErr == nil {
+				code = response.StatusCode
+				body, err = io.ReadAll(response.Body)
+				_ = response.Body.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if code == wantCode {
+					if string(body) != wantBody {
+						t.Fatalf("/readyz body = %s, want %s", body, wantBody)
+					}
+					return
+				}
+			}
+			select {
+			case <-testCtx.Done():
+				t.Fatalf(
+					"/readyz returned %d %s (%v), want %d %s",
+					code,
+					body,
+					requestErr,
+					wantCode,
+					wantBody,
+				)
+			case <-ticker.C:
+			}
+		}
+	}
+
+	const ready = `{"status":"ok","checks":{"db":"ok"}}`
+	waitReady(http.StatusOK, ready)
+	dbFailed.Store(true)
+	waitReady(http.StatusServiceUnavailable, `{"status":"unavailable","checks":{"db":"failed"}}`)
+	dbFailed.Store(false)
+	waitReady(http.StatusOK, ready)
+	cancel()
+	waitReady(http.StatusServiceUnavailable, `{"status":"unavailable","checks":{}}`)
+}
+
+func TestRunCloseTimeoutBoundsHTTPDrainAndServiceStop(t *testing.T) {
+	options, address := testListeningOptions(t, "")
 	const timeout = 250 * time.Millisecond
 	options.CloseTimeout = timeout
 	entered := make(chan struct{})
@@ -150,6 +244,7 @@ func TestRunCloseTimeoutBoundsHTTPDrainAndServiceStop(t *testing.T) {
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 	for conn == nil {
+		var err error
 		conn, err = (&net.Dialer{}).DialContext(testCtx, "tcp", address)
 		if err == nil {
 			break

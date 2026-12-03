@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/FlyTOmeLight/server-go/logger"
+	"github.com/FlyTOmeLight/server-go/middleware"
 	core "github.com/FlyTOmeLight/server-go/pkg"
 )
 
@@ -89,6 +90,7 @@ func TestRunRejectsNegativeTimeouts(t *testing.T) {
 }
 
 func TestRunFreezesRuntimeBeforeCleanup(t *testing.T) {
+	check := func(context.Context) error { return nil }
 	for _, buildErr := range []error{nil, errors.New("build failed")} {
 		name := "successful build"
 		if buildErr != nil {
@@ -119,6 +121,15 @@ func TestRunFreezesRuntimeBeforeCleanup(t *testing.T) {
 						) {
 							t.Errorf("escaped AddService returned %v", err)
 						}
+						if err := runtime.RegisterHealthCheck(
+							"db",
+							check,
+						); !errors.Is(
+							err,
+							errRuntimeFrozen,
+						) {
+							t.Errorf("escaped RegisterHealthCheck returned %v", err)
+						}
 						return nil
 					},
 				}); err != nil {
@@ -132,6 +143,27 @@ func TestRunFreezesRuntimeBeforeCleanup(t *testing.T) {
 			}
 			if !errors.Is(err, wantErr) || len(events) != 0 {
 				t.Fatalf("Run returned %v, want %v; escaped operations = %v", err, wantErr, events)
+			}
+		})
+	}
+}
+
+func TestRegisterHealthCheckRejectsInvalidInput(t *testing.T) {
+	check := func(context.Context) error { return nil }
+	for _, tc := range []struct {
+		scenario string
+		name     string
+		check    middleware.HealthCheck
+		want     string
+	}{
+		{scenario: "empty name", check: check, want: "health check name is blank"},
+		{scenario: "whitespace name", name: " \t\n", check: check, want: "health check name is blank"},
+		{scenario: "nil check", name: "db", want: `health check "db" is nil`},
+	} {
+		t.Run(tc.scenario, func(t *testing.T) {
+			var runtime Runtime
+			if err := runtime.RegisterHealthCheck(tc.name, tc.check); err == nil || err.Error() != tc.want {
+				t.Fatalf("RegisterHealthCheck returned %v, want %q", err, tc.want)
 			}
 		})
 	}

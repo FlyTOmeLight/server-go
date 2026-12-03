@@ -33,7 +33,7 @@ curl http://127.0.0.1:8080/hello
 
 ```sh
 go mod init github.com/your-org/your-service
-go get github.com/FlyTOmeLight/server-go@v0.19.1
+go get github.com/FlyTOmeLight/server-go@v0.19.2
 go mod tidy
 go run ./cmd/server
 ```
@@ -55,7 +55,7 @@ go mod tidy
 go build ./cmd/server ./cmd/cli
 ```
 
-生成器使用 HelloWorld 模板，并引用发布版框架 v0.19.1。按项目需求调整配置，API 文档可通过示例 Makefile 的 `doc` 目标重新生成。
+生成器使用 HelloWorld 模板，并引用发布版框架 v0.19.2。按项目需求调整配置，API 文档可通过示例 Makefile 的 `doc` 目标重新生成。
 
 ## 可运行示例
 
@@ -74,12 +74,12 @@ go build ./cmd/server ./cmd/cli
 
 ## 包总览
 
-以下能力对应当前版本（`v0.19.1`）。从 v0.19.0 之前的版本升级时，参照 [v0.19.0 迁移指南](docs/migration-v0.19.md) 核对接口和配置变化。
+以下能力对应当前版本（`v0.19.2`）。从 v0.19.0 之前的版本升级时，参照 [v0.19.0 迁移指南](docs/migration-v0.19.md) 核对接口和配置变化。
 
 | 包 | 职责与核心能力 |
 | --- | --- |
 | 根包 (`server`) | `Module` 接口、`NewBootstrap`（失败回滚、逆序关闭）、HTTP/Dapr 响应助手（`OK`、`Abort`） |
-| `app` | 泛型入口 `app.Run[T]`、`Options`、`Runtime`（单次解析类型化配置、初始化资源、配置监听、逆序关闭） |
+| `app` | 泛型入口 `app.Run[T]`、`Options`、`Runtime`（单次解析类型化配置、初始化资源、`RegisterHealthCheck`、配置监听、逆序关闭） |
 | `conf` / `conf/viperhook` | `Manager`、`Load`/`FromSettings`、`${env:}`/`${file:}`/`${secret:}` 占位符解析、AES-GCM 加解密与防抖监听 `Watch`（支持 K8s ConfigMap `..data`）；`conf/viperhook.DecodeHook()` 为 Viper 提供可选适配 |
 | `host` | `HTTPHost`（路由构建、热更新/重启边界、健康探针、`AdminListen`、TLS/mTLS、`UseH2C`、优雅停机）；与可选诊断包解耦；`ModbusHost` 位于 `host/modbus` |
 | `httpintegration` / `httpintegration/all` | `Install`、`InstallWithAuth`、`InstallDiagnostics`（装配调试日志、内置 stdlib `pprof`、`/feature`、静态资源、Console 代理与鉴权）；开启 `MetricsEnable`/`SwaggerEnable` 时需按需导入 `metrics`、`swagger` 或 `httpintegration/all` |
@@ -97,7 +97,7 @@ go build ./cmd/server ./cmd/cli
 | `db` / `db/migrate` / `db/mongodb` | 六种 SQL 驱动与池校验、参数脱敏 GORM 日志、`db.Transaction`、`UTCTime`/`Time`；`db/migrate` 版本化迁移；解耦的 `db/mongodb` 客户端、`Time` 与 `NewError` |
 | `redis` / `pubsub` / `cron` | `NewRedis`/`NewRedisLazy` 与 `redis.Module`；Dapr 订阅 `Registry` 与可复用连接的 `Publisher`；`TaskManager`/`PeriodTask` 调度器 |
 | `sdk` / `internalsdk` / `cli` | 基于 Resty v3 的 HTTP 客户端（`Request-ID` 与追踪传播、幂等重试、`Complete`、`DecodeError`、`PagingRequest`）、内部身份转发及 Cobra `CommandLine` |
-| `pkg/*` / `naming` / `constants` | `core.*` Gin 类型别名（含 `core.H`）、`core.NewEngine`、`core.CreateTestContext`、`NewID`/`NewUUID`、`ParseFile`、`StructDecode`、`pkg/binder`、`pkg/cache`、`pkg/election`、`pkg/modbus`、`pkg/datatypes`、`pkg/compare`、`pkg/values`、`naming`、`constants` |
+| `pkg/*` / `naming` / `constants` | `core.*` Gin 类型别名（含 `core.H` 和 `core.ResponseWriter`）、`core.NewEngine`、`core.CreateTestContext`、`core.SetMode`、`NewID`/`NewUUID`、`ParseFile`、`StructDecode`、`pkg/binder`、`pkg/cache`、`pkg/election`、`pkg/modbus`、`pkg/datatypes`、`pkg/compare`、`pkg/values`、`naming`、`constants` |
 
 ## 应用启动与配置
 
@@ -129,7 +129,7 @@ func Build(ctx context.Context, runtime *app.Runtime, cfg *Config) error {
 
 ## HTTP 生命周期、探针与安全中间件
 
-- **内置端点与优雅下线**。路由器默认启用请求 ID、请求日志、Recovery、统一 `ErrorHandler` 与标准 404/405，并安装 `/ping`、`/healthz`、`/livez`、`/readyz`（通过 `HTTPHost.RegisterHealthCheck` 注册自定义就绪检查）及主路由 `/version`。下线时先将 `/readyz` 标为不可用，等待 `PreStopDelay` 毫秒，再按 `CloseTimeout` 排空连接并停止服务。
+- **内置端点与优雅下线**。路由器默认启用请求 ID、请求日志、Recovery、统一 `ErrorHandler` 与标准 404/405，并安装 `/ping`、`/healthz`、`/livez`、`/readyz` 及主路由 `/version`。在 `app.Run` 的 `build` 内调用 `runtime.RegisterHealthCheck` 为 `/readyz` 添加依赖检查。下线时先将 `/readyz` 标为不可用，等待 `PreStopDelay` 毫秒，再按 `CloseTimeout` 排空连接并停止服务。
 - **端口隔离与传输安全**：默认超时为 `ReadTimeout` 20s、`ReadHeaderTimeout` 5s、`WriteTimeout` 10s、`IdleTimeout` 10s、`MaxHeaderBytes` 100000。设置 `HTTPServer.AdminListen` 后，`pprof`、`metrics` 与 `Swagger` 自动迁移到独立的明文 HTTP 管理端口，不再暴露于业务主端口（可通过 `HTTPHost.AdminAddress()` 获取实际地址）；主端口支持 `HTTPServer.TLS`（TLS 1.2+ 及可选 `ClientCAFile` mTLS 客户端证书校验）、`TrustedProxies` 及基于标准库 HTTP/2 的 `UseH2C`（prior knowledge 模式）。
 - **请求绑定、默认值与错误契约**：静态默认值在绑定前调用 `defaults.Set(&req)`（保留局部更新的显式零值），参数绑定使用 `binder.Bind(c, &req).All()` 或 `.JSON()`（严格单 JSON 文档、拒绝未知字段、1 MiB 限制），错误使用 `errors.Abort` / `errors.AbortWithError` 输出平铺 JSON 响应。Controller 与业务 `core` Service 传递 `*core.Context`，数据库、SDK 与后台操作必须使用 `c.Request.Context()`。
 - **防护、幂等与代理扩展**：
@@ -202,6 +202,11 @@ make check-fast  # 版本一致性、全模块 tidy -diff/测试/格式/vet、�
 
 - **依赖基线**：Go `1.27.0`；Kubernetes 组件固定使用 `v0.37.1` 与配套 `kube-openapi`（`v0.0.0-20260721132016-d427ff9ee9ad`），避免 schema v6 类型不一致。
 - **发布规则**：影响调用方的修复或功能合入 `main` 后打版本标签（兼容修复升 patch，新增能力或 `v0.x` 不兼容调整升 minor 并附迁移说明）；不重写既有标签，每次发版前必须同步检查并更新 [README.md](README.md) 与 [docs/integration-guide.md](docs/integration-guide.md)（能力清单、接入示例、配置边界与发布说明），同时更新示例依赖与 `scripts/gen_code.py`（版本号一致由 `scripts/check.py` 自动校验）。
+
+## v0.19.2
+
+- `app.Runtime.RegisterHealthCheck` 在装配期注册 `/readyz` 依赖检查。依赖失败或停机进入 `PreStopDelay` 时，`/readyz` 返回 HTTP 503。
+- 自定义响应中间件可嵌入 `core.ResponseWriter`。测试可用 `core.SetMode(core.TestMode)` 设置运行模式，门面也提供 `core.DebugMode` 和 `core.ReleaseMode`。
 
 ## v0.19.1
 
