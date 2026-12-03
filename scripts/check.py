@@ -159,6 +159,8 @@ def run(*args, cwd=ROOT, capture=False):
 
 
 def check_module(directory):
+    if directory == ROOT:
+        run('go', 'mod', 'tidy', '-diff', cwd=directory)
     # Compile through the required tests before gorgeous's bounded package load.
     run('go', 'test', '-count=1', './...', cwd=directory)
     diff = run('gorgeous', '-d', './...', cwd=directory, capture=True)
@@ -372,14 +374,12 @@ def check_generated(directory, name, modules):
 
 
 def run_race_checks():
-    run('go', 'test', '-count=1', '-race', '.', './apierr', './app', './host', './host/modbus', './middleware', './console', './errors',
-        './cli', './sdk', './internalsdk', './db', './db/all', './db/clickhouse', './db/gaussdb', './db/migrate',
-        './db/mysql', './db/postgres', './db/sqlite', './stream', './cron',
-        './pkg', './pkg/binder', './pkg/cache', './pkg/election', './pkg/modbus', './pkg/safety',
-        './conf', './conf/viperhook', './idempotence', './auth', './logger', './metrics', './proxy',
-        './httpintegration', './httpintegration/all', './redis', './pubsub', './version', './swagger', './swagger/swaggo',
-        './examples/streaming-service/...', './examples/postgresql-service/...')
-    run('go', 'test', '-count=1', '-race', './service', './sdk/go/...', cwd=EXAMPLES[0])
+    for module in (ROOT, *EXAMPLES):
+        # With GOWORK=off, ./... stops at nested module boundaries.
+        packages = run('go', 'list', '-race', './...', cwd=module, capture=True).split()
+        if not packages:
+            raise RuntimeError(f'No Go packages found for race checks in {module}')
+        run('go', 'test', '-count=1', '-race', *packages, cwd=module)
 
 
 def run_python_tests():

@@ -48,7 +48,7 @@ class FastCheckTest(unittest.TestCase):
     def test_fast_runs_shared_checks_without_docker_or_example_servers(self):
         with patch.multiple(check_script, postgres_database=DEFAULT, mysql_database=DEFAULT,
                             check_examples=DEFAULT, check_generated=DEFAULT, check_release_versions=DEFAULT,
-                            check_module=DEFAULT, run=DEFAULT) as steps, \
+                            check_module=DEFAULT, run_race_checks=DEFAULT, run=DEFAULT) as steps, \
                 patch.object(check_script.shutil, 'which', side_effect={'go': '/fake/go',
                                                                         'gorgeous': '/fake/gorgeous'}.get), \
                 patch.object(check_script.signal, 'signal'), contextlib.redirect_stdout(io.StringIO()):
@@ -59,13 +59,9 @@ class FastCheckTest(unittest.TestCase):
         steps['check_release_versions'].assert_called_once_with()
         self.assertEqual(steps['check_module'].call_args_list,
                          [call(module) for module in [check_script.ROOT, *check_script.EXAMPLES]])
-        root_race, example_race, python_tests = steps['run'].call_args_list
-        self.assertEqual(root_race.args[:4], ('go', 'test', '-count=1', '-race'))
-        self.assertTrue({'./pkg/cache', './pkg/safety', './version', './swagger'} <= set(root_race.args))
-        self.assertEqual(example_race, call('go', 'test', '-count=1', '-race', './service', './sdk/go/...',
-                                           cwd=check_script.EXAMPLES[0]))
-        self.assertEqual(python_tests, call(sys.executable, '-B', '-m', 'unittest', 'discover',
-                                           '-s', 'scripts', '-p', 'test_*.py'))
+        steps['run_race_checks'].assert_called_once_with()
+        steps['run'].assert_called_once_with(sys.executable, '-B', '-m', 'unittest', 'discover',
+                                            '-s', 'scripts', '-p', 'test_*.py')
 
     def test_stage_lint_skips_docker_race_and_examples(self):
         with patch.multiple(check_script, postgres_database=DEFAULT, mysql_database=DEFAULT,
@@ -92,18 +88,15 @@ class FastCheckTest(unittest.TestCase):
                 'SERVER_GO_TEST_MYSQL_DSN': 'mysql://preset',
             }), patch.multiple(check_script, postgres_database=DEFAULT, mysql_database=DEFAULT,
                                check_examples=DEFAULT, check_generated=DEFAULT, check_release_versions=DEFAULT,
-                               check_module=DEFAULT, run=DEFAULT) as steps, \
+                               check_module=DEFAULT, run_race_checks=DEFAULT, run=DEFAULT) as steps, \
                     patch.object(check_script.shutil, 'which', side_effect={'go': '/fake/go'}.get), \
                     patch.object(check_script.signal, 'signal'), contextlib.redirect_stdout(io.StringIO()):
                 check_script.main(['--stage', 'race'])
 
             for name in ('postgres_database', 'mysql_database', 'check_examples', 'check_generated',
-                         'check_release_versions', 'check_module'):
+                         'check_release_versions', 'check_module', 'run'):
                 steps[name].assert_not_called()
-            root_race, example_race = steps['run'].call_args_list
-            self.assertEqual(root_race.args[:4], ('go', 'test', '-count=1', '-race'))
-            self.assertEqual(example_race, call('go', 'test', '-count=1', '-race', './service', './sdk/go/...',
-                                               cwd=check_script.EXAMPLES[0]))
+            steps['run_race_checks'].assert_called_once_with()
             self.assertEqual(check_script.ENV['SERVER_GO_TEST_POSTGRES_DSN'], 'postgres://preset')
             self.assertEqual(check_script.ENV['SERVER_GO_TEST_MYSQL_DSN'], 'mysql://preset')
         finally:
@@ -135,6 +128,48 @@ class FastCheckTest(unittest.TestCase):
         finally:
             check_script.ENV.clear()
             check_script.ENV.update(env_backup)
+
+
+class GoChecksTest(unittest.TestCase):
+    def test_race_tests_the_packages_listed_in_each_module(self):
+        packages_by_module = {
+            check_script.ROOT: ['example.com/framework', 'example.com/framework/new-package'],
+            check_script.EXAMPLES[0]: ['example.com/hello-world/service'],
+            check_script.EXAMPLES[1]: ['example.com/service1/sdk'],
+            check_script.EXAMPLES[2]: ['example.com/service2/service'],
+            check_script.EXAMPLES[3]: ['example.com/combine-service/cmd'],
+        }
+
+        def fake_run(*args, cwd, capture=False):
+            if capture:
+                return '\n'.join(packages_by_module[cwd]) + '\n'
+
+        with patch.object(check_script, 'run', side_effect=fake_run) as run:
+            check_script.run_race_checks()
+
+        expected_calls = []
+        for module, packages in packages_by_module.items():
+            expected_calls.extend([
+                call('go', 'list', '-race', './...', cwd=module, capture=True),
+                call('go', 'test', '-count=1', '-race', *packages, cwd=module),
+            ])
+        self.assertEqual(run.call_args_list, expected_calls)
+
+    def test_only_root_module_runs_tidy_gate(self):
+        with patch.object(check_script, 'run', return_value='') as run:
+            for module in (check_script.ROOT, *check_script.EXAMPLES):
+                check_script.check_module(module)
+
+        tidy_calls = [command for command in run.call_args_list if command.args[:2] == ('go', 'mod')]
+        self.assertEqual(tidy_calls, [call('go', 'mod', 'tidy', '-diff', cwd=check_script.ROOT)])
+
+    def test_root_module_stops_at_failing_tidy_gate(self):
+        failure = subprocess.CalledProcessError(1, ['go', 'mod', 'tidy', '-diff'])
+        with patch.object(check_script, 'run', side_effect=failure) as run:
+            with self.assertRaises(subprocess.CalledProcessError):
+                check_script.check_module(check_script.ROOT)
+
+        run.assert_called_once_with('go', 'mod', 'tidy', '-diff', cwd=check_script.ROOT)
 
 
 class CommandFailureTest(unittest.TestCase):
