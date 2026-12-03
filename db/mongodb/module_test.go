@@ -4,15 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
+	"math"
 	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/options"
-	"go.mongodb.org/mongo-driver/x/mongo/driver"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/x/mongo/driver"
 
 	serrors "github.com/FlyTOmeLight/server-go/errors"
 	"github.com/FlyTOmeLight/server-go/sdk"
@@ -68,7 +68,7 @@ type cancellableDeployment struct{ driver.SingleServerDeployment }
 func (cancellableDeployment) Disconnect(ctx context.Context) error { return ctx.Err() }
 
 func TestModuleRetainsClientForCloseRetry(t *testing.T) {
-	conn, err := mongo.NewClient(&options.ClientOptions{Deployment: cancellableDeployment{}})
+	conn, err := mongo.Connect(&options.ClientOptions{Deployment: cancellableDeployment{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,6 +87,22 @@ func TestModuleRetainsClientForCloseRetry(t *testing.T) {
 	}
 }
 
+func TestModuleConcurrentClose(t *testing.T) {
+	conn, err := mongo.Connect()
+	require.NoError(t, err)
+	module := &Module{Client: &DB{Client: conn}}
+	var workers sync.WaitGroup
+	for range 8 {
+		workers.Go(func() {
+			if err := module.Close(t.Context()); err != nil {
+				t.Errorf("closing module: %v", err)
+			}
+		})
+	}
+	workers.Wait()
+	require.Nil(t, module.Client)
+}
+
 func TestGetFindOptionsPreservesSortPriority(t *testing.T) {
 	client := &DB{}
 	request := sdk.PagingRequest{
@@ -95,13 +111,10 @@ func TestGetFindOptionsPreservesSortPriority(t *testing.T) {
 	}
 	want := bson.D{{Key: "z", Value: -1}, {Key: "a", Value: 1}, {Key: "id", Value: 1}}
 	for range 32 {
-		options, err := client.GetFindOptions(request)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !reflect.DeepEqual(options.Sort, want) || *options.Limit != 10 || *options.Skip != 10 {
-			t.Fatalf("unexpected find options: %+v, want sort %v, limit 10, skip 10", options, want)
-		}
+		got := findOptions(t, client, request)
+		require.Equal(t, want, got.Sort)
+		require.Equal(t, int64(10), *got.Limit)
+		require.Equal(t, int64(10), *got.Skip)
 	}
 	for _, invalid := range []string{`[]`, `{"id":1}`, `{"id":"asc"} {}`} {
 		if _, err := client.GetFindOptions(sdk.PagingRequest{Orders: []string{invalid}}); err == nil {
@@ -110,11 +123,29 @@ func TestGetFindOptionsPreservesSortPriority(t *testing.T) {
 	}
 }
 
+func TestGetFindOptionsSaturatesOffset(t *testing.T) {
+	got := findOptions(t, &DB{}, sdk.PagingRequest{PageNo: math.MaxInt, PageSize: 200})
+	require.Equal(t, int64(math.MaxInt), *got.Skip)
+	require.Equal(t, int64(200), *got.Limit)
+}
+
+func findOptions(t *testing.T, client *DB, request sdk.PagingRequest) options.FindOptions {
+	t.Helper()
+	builder, err := client.GetFindOptions(request)
+	require.NoError(t, err)
+	var got options.FindOptions
+	for _, set := range builder.List() {
+		require.NoError(t, set(&got))
+	}
+	return got
+}
+
 func TestDefaultCollectionConcurrentAccess(t *testing.T) {
-	conn, err := mongo.NewClient()
+	conn, err := mongo.Connect()
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { require.NoError(t, conn.Disconnect(context.Background())) })
 	client := &DB{Client: conn, config: &Config{DB: "test"}}
 	client.SetDefaultCollection("first")
 	var workers sync.WaitGroup
