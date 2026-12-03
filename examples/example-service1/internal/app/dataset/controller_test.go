@@ -11,7 +11,6 @@ import (
 	serrors "github.com/FlyTOmeLight/server-go/errors"
 	core "github.com/FlyTOmeLight/server-go/pkg"
 	"github.com/FlyTOmeLight/server-go/pkg/binder"
-	"github.com/gin-gonic/gin"
 )
 
 func TestInvalidRequestsCompleteWithoutErrorMiddleware(t *testing.T) {
@@ -28,7 +27,7 @@ func TestInvalidRequestsCompleteWithoutErrorMiddleware(t *testing.T) {
 		{method: http.MethodDelete, path: "/v1/projects/:projectName/datasets/:localName", target: "/v1/projects/project1/datasets/_", handler: controller.deleteDataset},
 	} {
 		t.Run(test.method+test.target, func(t *testing.T) {
-			router := gin.New()
+			router := core.NewEngine()
 			continued := false
 			router.Handle(test.method, test.path, test.handler, func(*core.Context) { continued = true })
 			request := httptest.NewRequest(test.method, test.target, strings.NewReader(test.body))

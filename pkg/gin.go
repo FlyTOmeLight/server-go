@@ -1,6 +1,8 @@
 package core
 
 import (
+	"net/http"
+
 	"github.com/gin-gonic/gin"
 )
 
@@ -13,3 +15,16 @@ type RouterGroup = gin.RouterGroup
 type Context = gin.Context
 
 type HandlerFunc = gin.HandlerFunc
+
+// H is a map used for structured HTTP responses.
+type H = gin.H
+
+// NewEngine creates an HTTP engine without default middleware.
+func NewEngine() *Engine {
+	return gin.New()
+}
+
+// CreateTestContext creates a context backed by w and a fresh engine for tests.
+func CreateTestContext(w http.ResponseWriter) (*Context, *Engine) {
+	return gin.CreateTestContext(w)
+}

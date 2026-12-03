@@ -3,11 +3,10 @@ module github.com/FlyTOmeLight/server-go/examples/example-combine-service
 go 1.27.0
 
 require (
-	github.com/FlyTOmeLight/server-go v0.19.0
+	github.com/FlyTOmeLight/server-go v0.19.1
 	github.com/FlyTOmeLight/server-go/examples/example-hello-world v0.0.0
 	github.com/FlyTOmeLight/server-go/examples/example-service1 v0.0.0
 	github.com/FlyTOmeLight/server-go/examples/example-service2 v0.0.0
-	github.com/gin-gonic/gin v1.12.0
 )
 
 require (
@@ -22,6 +21,7 @@ require (
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
 	github.com/gabriel-vasile/mimetype v1.4.15 // indirect
 	github.com/gin-contrib/sse v1.1.2 // indirect
+	github.com/gin-gonic/gin v1.12.0 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/go-playground/locales v0.14.2 // indirect

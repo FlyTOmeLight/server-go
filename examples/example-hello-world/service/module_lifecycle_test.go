@@ -10,7 +10,6 @@ import (
 	"github.com/FlyTOmeLight/server-go/constants"
 	"github.com/FlyTOmeLight/server-go/db"
 	core "github.com/FlyTOmeLight/server-go/pkg"
-	"github.com/gin-gonic/gin"
 )
 
 func TestModuleRebuiltRoutesReuseBusinessResources(t *testing.T) {
@@ -29,7 +28,7 @@ func TestModuleRebuiltRoutesReuseBusinessResources(t *testing.T) {
 	defer svc.Stop(ctx)
 	var first []byte
 	for index := 0; index < 2; index++ {
-		engine := gin.New()
+		engine := core.NewEngine()
 		engine.Use(func(c *core.Context) {
 			c.Set(constants.KeyTenantID, "tenant")
 			c.Set(constants.KeyUserID, "user")

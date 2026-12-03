@@ -1,6 +1,8 @@
 package binder
 
 import (
+	"bytes"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +13,27 @@ import (
 	"github.com/FlyTOmeLight/server-go/errors"
 	core "github.com/FlyTOmeLight/server-go/pkg"
 )
+
+func TestMultiFormValidatesStruct(t *testing.T) {
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	if err := form.WriteField("name", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := form.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, _ := core.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/", &body)
+	ctx.Request.Header.Set("Content-Type", form.FormDataContentType())
+	var req struct {
+		Name string `form:"name" binding:"required"`
+	}
+	err := Bind(ctx, &req).MultiForm().Error()
+	if err == nil || !strings.Contains(err.Error(), "'required' tag") {
+		t.Fatalf("expected validation of the required name field, got %v", err)
+	}
+}
 
 func TestBoundedStrictJSON(t *testing.T) {
 	for _, tc := range []struct {

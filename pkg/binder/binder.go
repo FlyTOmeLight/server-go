@@ -91,8 +91,13 @@ func (b *HTTPBinder) Form() *HTTPBinder {
 	return b
 }
 
+// MultiForm binds and validates a multipart form within the request body limit.
+// The default is MaxMultipartBytes and can be overridden with WithMultipartBodyLimit.
 func (b *HTTPBinder) MultiForm() *HTTPBinder {
-	err := b.context.ShouldBindWith(b.req, binding.FormMultipart)
+	err := bindMultipart(b.context.Request, b.req)
+	if err == nil {
+		err = binding.Validator.ValidateStruct(b.req)
+	}
 	if err != nil {
 		b.errs = append(b.errs, err)
 	}

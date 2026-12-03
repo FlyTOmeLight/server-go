@@ -5,8 +5,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/gin-gonic/gin"
-
 	"github.com/FlyTOmeLight/server-go/constants"
 	serrors "github.com/FlyTOmeLight/server-go/errors"
 	"github.com/FlyTOmeLight/server-go/logger"
@@ -65,7 +63,7 @@ func (s *Controller) greet(c *core.Context) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		err := events.Send("message", gin.H{"text": text})
+		err := events.Send("message", core.H{"text": text})
 		sendFailed = err != nil
 		return err
 	})
@@ -81,5 +79,5 @@ func (s *Controller) greet(c *core.Context) {
 		_ = events.Send("error", detail)
 		return
 	}
-	_ = events.Send("done", gin.H{})
+	_ = events.Send("done", core.H{})
 }

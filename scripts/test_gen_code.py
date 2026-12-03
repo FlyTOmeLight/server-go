@@ -77,8 +77,9 @@ class GeneratorTest(unittest.TestCase):
                 self.assertFalse(list(target.rglob('*.tmp*')))
                 for module in modules:
                     self.assertTrue((target / 'internal' / 'app' / module.lower()).is_dir())
-                self.assertNotIn('github.com/FlyTOmeLight/server-go/examples/example-hello-world',
-                                 '\n'.join(path.read_text() for path in target.rglob('*.go')))
+                sources = '\n'.join(path.read_text() for path in target.rglob('*.go'))
+                self.assertNotIn('github.com/FlyTOmeLight/server-go/examples/example-hello-world', sources)
+                self.assertNotIn('"github.com/gin-gonic/gin"', sources)
                 self.assertTrue((target / 'service' / 'service.go').is_file())
                 self.assertFalse((target / 'internal' / 'service').exists())
                 for lifecycle_test in (target / 'service').glob('*lifecycle_test.go'):

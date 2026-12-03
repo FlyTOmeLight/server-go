@@ -3,9 +3,8 @@ module github.com/FlyTOmeLight/server-go/examples/example-service1
 go 1.27.0
 
 require (
-	github.com/FlyTOmeLight/server-go v0.19.0
+	github.com/FlyTOmeLight/server-go v0.19.1
 	github.com/creasty/defaults v1.11.0
-	github.com/gin-gonic/gin v1.12.0
 	github.com/jinzhu/copier v0.3.5
 	github.com/spf13/cobra v1.10.2
 	github.com/stretchr/testify v1.12.1
@@ -23,6 +22,7 @@ require (
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
 	github.com/gabriel-vasile/mimetype v1.4.15 // indirect
 	github.com/gin-contrib/sse v1.1.2 // indirect
+	github.com/gin-gonic/gin v1.12.0 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/go-playground/locales v0.14.2 // indirect

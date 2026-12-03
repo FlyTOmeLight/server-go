@@ -8,10 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gin-gonic/gin"
-
 	"github.com/FlyTOmeLight/server-go/constants"
 	serrors "github.com/FlyTOmeLight/server-go/errors"
+	core "github.com/FlyTOmeLight/server-go/pkg"
 )
 
 func TestFailuresBeforeStreamingCompleteHTTPError(t *testing.T) {
@@ -28,7 +27,7 @@ func TestFailuresBeforeStreamingCompleteHTTPError(t *testing.T) {
 				generated = true
 				return nil
 			}))
-			router := gin.New()
+			router := core.NewEngine()
 			if err := controller.RegisterRoutes(router.Group("")); err != nil {
 				t.Fatal(err)
 			}
