@@ -69,7 +69,7 @@ func TestPostgreSQLCRUDAndLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(log.Close)
+	t.Cleanup(func() { _ = log.Close() })
 	httpHost, err := host.NewHTTPHost(manager, log, nil, notes)
 	if err != nil {
 		t.Fatal(err)

@@ -197,6 +197,163 @@ func TestConcurrentSyncPreservesForbiddenUpdate(t *testing.T) {
 	}
 }
 
+func TestExistingForbiddenUpdateRejectsReplacementPolicy(t *testing.T) {
+	ctx := t.Context()
+	manager := newStartedTaskManager(t, ctx, false)
+	task := &testTask{name: "fixed"}
+	original := NewPeriodTask(task, nil, ForbiddenUpdate, true)
+	if err := manager.Add(ctx, original); err != nil {
+		t.Fatal(err)
+	}
+	for _, policy := range []UpdatePolicy{AutoUpdate, Recreate} {
+		replacement := &testTask{name: task.name}
+		next := NewPeriodTask(replacement, nil, policy, false)
+		if err := manager.Add(ctx, next); err == nil {
+			t.Fatalf("Add accepted replacement with policy %s", policy)
+		}
+		if err := manager.SyncTasks(ctx, map[string]*PeriodTask{task.name: next}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if manager.GetPeriodTask(task.name) != original || !original.enabled ||
+			task.stopped.Load() != 0 || replacement.initialized.Load() != 0 {
+			t.Fatalf("policy %s changed the fixed task", policy)
+		}
+	}
+}
+
+func TestScheduledTickSkipsOverlappingSync(t *testing.T) {
+	ctx := t.Context()
+	manager := newStartedTaskManager(t, ctx, true)
+	entered, release := make(chan struct{}), make(chan struct{})
+	releaseSync := sync.OnceFunc(func() { close(release) })
+	defer releaseSync()
+	var calls atomic.Int32
+	if err := manager.RegisterSyncHandler(func(context.Context) (map[string]*PeriodTask, error) {
+		if calls.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	job := manager.scheduler.Entries()[0].WrappedJob
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		job.Run()
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("first tick did not enter sync")
+	}
+	overlapDone := make(chan struct{})
+	go func() {
+		defer close(overlapDone)
+		for range 10 {
+			job.Run()
+		}
+	}()
+	select {
+	case <-overlapDone:
+	case <-time.After(time.Second):
+		t.Fatal("overlapping ticks queued behind the first tick")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("overlapping ticks reached sync: %d calls", calls.Load())
+	}
+	releaseSync()
+	select {
+	case <-firstDone:
+	case <-time.After(time.Second):
+		t.Fatal("first tick did not finish")
+	}
+	job.Run()
+	if calls.Load() != 2 {
+		t.Fatalf("next tick was skipped: %d calls", calls.Load())
+	}
+}
+
+func TestScheduledTickRecoversSyncAndErrorHandlerPanics(t *testing.T) {
+	ctx := t.Context()
+	manager := newStartedTaskManager(t, ctx, true)
+	started := make(chan struct{})
+	task := &testTask{name: "next", start: func(context.Context) error { close(started); return nil }}
+	calls := 0
+	if err := manager.RegisterSyncHandler(func(context.Context) (map[string]*PeriodTask, error) {
+		calls++
+		if calls == 1 {
+			panic("sync panic")
+		}
+		return map[string]*PeriodTask{task.name: NewPeriodTask(task, nil, AutoUpdate, true)}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var reported error
+	manager.SetErrorHandler(func(err error) {
+		reported = err
+		panic("error handler panic")
+	})
+	job := manager.scheduler.Entries()[0].WrappedJob
+	job.Run()
+	if reported == nil || !strings.Contains(reported.Error(), "sync handler panic: sync panic") {
+		t.Fatalf("sync panic report = %v", reported)
+	}
+	job.Run()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("next tick did not start the task")
+	}
+}
+
+func TestStopWaitsForDirectExecSync(t *testing.T) {
+	ctx := t.Context()
+	manager := newStartedTaskManager(t, ctx, true)
+	task := &testTask{name: "existing"}
+	if err := manager.Add(ctx, NewPeriodTask(task, nil, AutoUpdate, true)); err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	releaseSync := sync.OnceFunc(func() { close(release) })
+	defer releaseSync()
+	if err := manager.RegisterSyncHandler(func(context.Context) (map[string]*PeriodTask, error) {
+		close(entered)
+		<-release
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	execDone := make(chan error, 1)
+	go func() { execDone <- manager.Exec(ctx) }()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("Exec did not enter sync")
+	}
+	stopCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if err := manager.Stop(stopCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Stop while Exec was syncing returned %v", err)
+	}
+	if task.stopped.Load() != 0 {
+		t.Fatal("Stop cleaned up tasks before Exec finished syncing")
+	}
+	releaseSync()
+	select {
+	case err := <-execDone:
+		if err == nil || !strings.Contains(err.Error(), "task manager is stopping") {
+			t.Fatalf("Exec while stopping returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Exec did not finish")
+	}
+	if err := manager.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestFailedInitCleanupEvictsTaskDuringExecution(t *testing.T) {
 	ctx := context.Background()
 	manager := newStartedTaskManager(t, ctx, false)

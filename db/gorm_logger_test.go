@@ -138,7 +138,7 @@ func TestSQLLogsOmitBoundValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(log.Close)
+	t.Cleanup(func() { _ = log.Close() })
 	database := &db.Module{Config: &db.Config{Driver: db.DriverSQLite, DB: ":memory:", MaxOpenConns: 1}}
 	if err := database.Initialize(t.Context()); err != nil {
 		t.Fatal(err)

@@ -266,6 +266,43 @@ func TestRunPeriodUsesTargetTimeZone(t *testing.T) {
 	}
 }
 
+func TestRunPeriodOnDaylightSavingTransitions(t *testing.T) {
+	newYork, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if (*RunPeriod)(nil).IsValid() {
+		t.Fatal("nil period accepted")
+	}
+	start := time.Date(2000, 1, 1, 6, 30, 0, 0, time.UTC)
+	end := time.Date(2000, 1, 1, 7, 30, 0, 0, time.UTC)
+	period := RunPeriod{Start: &start, End: &end}
+	for _, tt := range []struct {
+		name, utc string
+		want      bool
+	}{
+		{name: "before spring window", utc: "2026-03-08T06:29:59Z", want: false},
+		{name: "spring start at 01:30 EST", utc: "2026-03-08T06:30:00Z", want: true},
+		{name: "spring end at 03:30 EDT", utc: "2026-03-08T07:30:00Z", want: true},
+		{name: "after spring window", utc: "2026-03-08T07:30:01Z", want: false},
+		{name: "fall first 01:45 EDT", utc: "2026-11-01T05:45:00Z", want: false},
+		{name: "fall second 01:45 EST", utc: "2026-11-01T06:45:00Z", want: true},
+		{name: "historical offset would misclassify", utc: "2026-07-01T06:00:00Z", want: false},
+		{name: "summer start at 02:30 EDT", utc: "2026-07-01T06:30:00Z", want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			target, err := time.Parse(time.RFC3339, tt.utc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			target = target.In(newYork)
+			if got := period.IsValid(target); got != tt.want {
+				t.Fatalf("period.IsValid(%s)=%v; want %v", target, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestUnstartedTaskSkipsWindowStop(t *testing.T) {
 	ctx := context.Background()
 	for _, tt := range []struct {
@@ -351,6 +388,8 @@ func TestWorkerReportsTaskErrorsAndPanic(t *testing.T) {
 	reported := make(chan error, 8)
 	manager.SetErrorHandler(func(err error) { reported <- err })
 	panickingCtx := make(chan context.Context, 1)
+	restarted := make(chan struct{})
+	var startAttempts atomic.Int32
 	badStart := &testTask{name: "bad-start", startErr: failStart}
 	var stopAttempts atomic.Int32
 	badStop := &testTask{name: "bad-stop", stop: func(context.Context) error {
@@ -360,8 +399,12 @@ func TestWorkerReportsTaskErrorsAndPanic(t *testing.T) {
 		return nil
 	}}
 	panicking := &testTask{name: "panicking", start: func(ctx context.Context) error {
-		panickingCtx <- ctx
-		panic("panic from Start")
+		if startAttempts.Add(1) == 1 {
+			panickingCtx <- ctx
+			panic("panic from Start")
+		}
+		close(restarted)
+		return nil
 	}}
 	for _, task := range []*testTask{badStart, badStop, panicking} {
 		period := NewPeriodTask(task, nil, AutoUpdate, true)
@@ -398,6 +441,14 @@ func TestWorkerReportsTaskErrorsAndPanic(t *testing.T) {
 	}
 	if manager.GetTask(badStop.name) != badStop {
 		t.Fatal("failed resource was discarded")
+	}
+	if err := manager.Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-restarted:
+	case <-time.After(time.Second):
+		t.Fatal("worker did not restart the panicking task")
 	}
 }
 
@@ -621,6 +672,76 @@ func TestFailedCleanupRemainsOwnedAndCanBeRetried(t *testing.T) {
 	}
 	if attempts.Load() != 2 {
 		t.Fatal("successful resource cleanup repeated")
+	}
+}
+
+func TestStopSucceedsAfterFailedTaskIsRemoved(t *testing.T) {
+	manager, err := NewTaskManager(time.Hour, 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attempts atomic.Int32
+	firstErr := errors.New("first stop failed")
+	task := &testTask{name: "retry", stop: func(context.Context) error {
+		if attempts.Add(1) == 1 {
+			return firstErr
+		}
+		return nil
+	}}
+	ctx := t.Context()
+	if err := manager.Add(ctx, NewPeriodTask(task, nil, AutoUpdate, true)); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Stop(ctx); !errors.Is(err, firstErr) {
+		t.Fatalf("first Stop returned %v", err)
+	}
+	if err := manager.Remove(ctx, task.name); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Stop(ctx); err != nil {
+		t.Fatalf("Stop after Remove returned %v", err)
+	}
+}
+
+func TestAddCleansInitializedTaskWhenStopWins(t *testing.T) {
+	ctx := t.Context()
+	manager := newStartedTaskManager(t, ctx, false)
+	inInit, release := make(chan struct{}), make(chan struct{})
+	releaseInit := sync.OnceFunc(func() { close(release) })
+	defer releaseInit()
+	task := &testTask{name: "initializing", init: func(context.Context) error {
+		close(inInit)
+		<-release
+		return nil
+	}}
+	addResult := make(chan error, 1)
+	go func() {
+		addResult <- manager.Add(ctx, NewPeriodTask(task, nil, AutoUpdate, true))
+	}()
+	select {
+	case <-inInit:
+	case <-time.After(time.Second):
+		t.Fatal("Add did not enter Init")
+	}
+	stopCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if err := manager.Stop(stopCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Stop during Init returned %v", err)
+	}
+	releaseInit()
+	select {
+	case err := <-addResult:
+		if err == nil || !strings.Contains(err.Error(), "task manager is stopping") {
+			t.Fatalf("Add during Stop returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Add did not exit")
+	}
+	if err := manager.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if manager.GetTask(task.name) != nil || task.stopped.Load() != 1 {
+		t.Fatal("task initialized during Stop was not cleaned up exactly once")
 	}
 }
 

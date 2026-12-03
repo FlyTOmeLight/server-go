@@ -129,6 +129,6 @@ func newHTTPTestLogger(t *testing.T) (*logger.Logger, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(log.Close)
+	t.Cleanup(func() { _ = log.Close() })
 	return log, path
 }

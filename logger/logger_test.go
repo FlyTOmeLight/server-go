@@ -3,10 +3,12 @@ package logger
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -89,7 +91,7 @@ func TestDisabledLevelDoesNotFormatArguments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(l.Close)
+	t.Cleanup(func() { _ = l.Close() })
 	calls := 0
 	argument := logStringer(func() string {
 		calls++
@@ -105,17 +107,118 @@ func TestDisabledLevelDoesNotFormatArguments(t *testing.T) {
 	}
 }
 
-type countingCloser struct{ closes int }
+type countingCloser struct {
+	closes int
+	err    error
+}
 
-func (c *countingCloser) Close() error { c.closes++; return nil }
+func (c *countingCloser) Close() error { c.closes++; return c.err }
 
-func TestCloseIsIdempotent(t *testing.T) {
-	file := &countingCloser{}
-	l := &Logger{files: []io.Closer{file}}
-	l.Close()
-	l.Close()
+type failingSyncer struct {
+	io.Writer
+	err error
+}
+
+func (s failingSyncer) Sync() error { return s.err }
+
+func TestCloseIsIdempotentAndAggregatesErrors(t *testing.T) {
+	syncErr, closeErr := errors.New("sync failed"), errors.New("close failed")
+	file := &countingCloser{err: closeErr}
+	l := &Logger{outputs: []*logOutput{{writer: failingSyncer{Writer: io.Discard, err: syncErr}, closer: file}}}
+	for range 2 {
+		if err := l.Close(); !errors.Is(err, syncErr) || !errors.Is(err, closeErr) {
+			t.Fatalf("close error = %v", err)
+		}
+	}
 	if file.closes != 1 {
 		t.Fatalf("closed log file %d times", file.closes)
+	}
+}
+
+func TestClosePreventsRotatingLogReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rotating.log")
+	log, err := NewLogger(&Config{Outputs: []Output{{Type: "file", Path: path, Rotation: true}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = log.Close() })
+	child := log.With("source", "child")
+	slog := child.Slog()
+	log.Infof(t.Context(), "before close")
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	log.Infof(t.Context(), "root after close")
+	child.Infof(t.Context(), "child after close")
+	slog.Info("slog after close")
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("closed logger recreated its file: %v", err)
+	}
+}
+
+func TestRuntimeLevelWithImplicitBaseAndExplicitOutput(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "debug.log")
+	log, err := NewLogger(&Config{Outputs: []Output{{Type: "file", Path: path, Level: "debug"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = log.Close() })
+	log.Debugf(t.Context(), "initially filtered")
+	if err := log.SetLevel("debug"); err != nil {
+		t.Fatal(err)
+	}
+	log.Debugf(t.Context(), "enabled debug")
+	if err := log.SetLevel("error"); err != nil {
+		t.Fatal(err)
+	}
+	log.Debugf(t.Context(), "filtered again")
+	if entries := readLogEntries(t, path); len(entries) != 1 || entries[0]["msg"] != "enabled debug" {
+		t.Fatalf("unexpected entries: %v", entries)
+	}
+}
+
+func TestConsoleSyncIgnoresUnsupportedSync(t *testing.T) {
+	for _, code := range []syscall.Errno{syscall.EINVAL, syscall.ENOTTY, syscall.EBADF} {
+		t.Run(code.Error(), func(t *testing.T) {
+			writer := consoleOutput{
+				WriteSyncer: failingSyncer{
+					Writer: io.Discard,
+					err:    &os.PathError{Op: "sync", Path: "stdout", Err: code},
+				},
+			}
+			if err := writer.Sync(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	normalErr := &os.PathError{Op: "sync", Path: "stdout", Err: syscall.EIO}
+	writer := consoleOutput{WriteSyncer: failingSyncer{Writer: io.Discard, err: normalErr}}
+	if err := writer.Sync(); !errors.Is(err, normalErr) {
+		t.Fatalf("unexpected console sync error: %v", err)
+	}
+
+	reader, stdout, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer stdout.Close()
+	original := os.Stdout
+	os.Stdout = stdout
+	log, err := NewLogger(&Config{Outputs: []Output{{Type: "stdout"}}})
+	os.Stdout = original
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = log.Close() })
+	if err := log.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -143,7 +246,7 @@ func TestRuntimeLevelPreservesOutputThresholds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(log.Close)
+	t.Cleanup(func() { _ = log.Close() })
 	ctx := context.Background()
 	log.Debugf(ctx, "initial debug")
 	if err := log.SetLevel("Debug"); err != nil {
@@ -204,7 +307,7 @@ func TestLogEncodersAndDiagnostics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(log.Close)
+	t.Cleanup(func() { _ = log.Close() })
 	ctx := WithContext(context.Background(), log)
 	Infof(ctx, "plain message")
 	log.Errorf(ctx, "error with stack")
