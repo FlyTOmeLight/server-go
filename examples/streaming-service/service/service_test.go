@@ -13,7 +13,6 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/FlyTOmeLight/server-go/conf"
-	"github.com/FlyTOmeLight/server-go/console"
 	serrors "github.com/FlyTOmeLight/server-go/errors"
 	clientapi "github.com/FlyTOmeLight/server-go/examples/streaming-service/sdk/go/greetingv1"
 	"github.com/FlyTOmeLight/server-go/host"
@@ -53,6 +52,7 @@ func TestStreamFlushDeadlineAndClose(t *testing.T) {
 				HTTPServer: conf.HTTPServerConfig{
 					APIBasePath:         basePath,
 					AltoHandlerAPIError: mode == "auto-error",
+					ConsoleEnable:       mode == "console",
 				},
 			})
 			if err != nil {
@@ -75,13 +75,7 @@ func TestStreamFlushDeadlineAndClose(t *testing.T) {
 			defer backend.Close()
 			endpoint := backend.URL + basePath
 			if mode == "console" {
-				engine := gin.New()
-				engine.GET("/streaming-service/api/*any", console.Reverse(&conf.HTTPServerConfig{
-					Listen: strings.TrimPrefix(backend.URL, "http://"), WriteTimeout: 1000,
-				}, 100, engine))
-				frontend := httptest.NewServer(engine)
-				defer frontend.Close()
-				endpoint = frontend.URL + "/streaming-service/api"
+				endpoint = backend.URL + "/streaming-service/api"
 			}
 			client, err := clientapi.NewClient(endpoint)
 			if err != nil {

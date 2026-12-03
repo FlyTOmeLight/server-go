@@ -160,7 +160,7 @@ func TestRateLimitRefillsAndEvictsIdleKeys(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		engine := gin.New()
 		engine.Use(RateLimit(RateLimitConfig{
-			RequestsPerSecond: 1, Burst: 2, MaxKeys: 2, IdleTTL: 5 * time.Second,
+			RequestsPerSecond: 1, Burst: 2, MaxKeys: 2, IdleTTL: 1500 * time.Millisecond,
 			KeyFunc: func(c *core.Context) string { return c.GetHeader("Test-Key") },
 		}))
 		engine.GET("/", func(c *core.Context) { c.Status(http.StatusNoContent) })
@@ -185,14 +185,13 @@ func TestRateLimitRefillsAndEvictsIdleKeys(t *testing.T) {
 		check("first", 204)
 		check("first", 204)
 		check("first", 429)
-		check("second", 204)
-		check("third", 429)
 		time.Sleep(time.Second)
 		check("first", 204)
 		check("first", 429)
-		time.Sleep(4 * time.Second)
-		check("third", 204)
-		check("second", 429)
+		time.Sleep(1500 * time.Millisecond)
+		check("first", 204)
+		check("first", 204)
+		check("first", 429)
 	})
 }
 

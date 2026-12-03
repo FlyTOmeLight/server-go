@@ -1,6 +1,8 @@
 package binder
 
 import (
+	"context"
+	stderrors "errors"
 	"maps"
 	"mime/multipart"
 	"net/http"
@@ -8,12 +10,27 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin/binding"
+
+	"github.com/FlyTOmeLight/server-go/errors"
 )
+
+// MaxMultipartBytes is the default total multipart request size limit.
+const MaxMultipartBytes = 32 << 20
+
+const multipartMemory = 8 << 20
+
+type multipartLimitKey struct{}
+
+// WithMultipartBodyLimit overrides the total multipart body size allowed by
+// Bind(c, dst).All(). A nonpositive limit selects MaxMultipartBytes.
+func WithMultipartBodyLimit(request *http.Request, limit int64) *http.Request {
+	return request.WithContext(context.WithValue(request.Context(), multipartLimitKey{}, limit))
+}
 
 // Gin exposes its form mapping without validation, but its multipart file mapper
 // is private. Keep file assignment here so All can validate after URI/query merge.
 func bindMultipart(request *http.Request, target any) error {
-	if err := request.ParseMultipartForm(32 << 20); err != nil {
+	if err := parseMultipart(request); err != nil {
 		return err
 	}
 	if _, err := bindMultipartFiles(
@@ -30,6 +47,32 @@ func bindMultipart(request *http.Request, target any) error {
 		}
 	}
 	return binding.MapFormWithTag(target, values, "form")
+}
+
+func parseMultipart(request *http.Request) error {
+	limit, _ := request.Context().Value(multipartLimitKey{}).(int64)
+	if limit <= 0 {
+		limit = MaxMultipartBytes
+	}
+	tooLarge := func() error {
+		return errors.NewError(
+			http.StatusRequestEntityTooLarge,
+			"PayloadTooLarge",
+			"multipart body exceeds size limit",
+		)
+	}
+	if request.ContentLength > limit {
+		return tooLarge()
+	}
+	if request.MultipartForm == nil && request.Body != nil {
+		request.Body = http.MaxBytesReader(nil, request.Body, limit)
+	}
+	err := request.ParseMultipartForm(multipartMemory)
+	var oversized *http.MaxBytesError
+	if stderrors.As(err, &oversized) || stderrors.Is(err, multipart.ErrMessageTooLarge) {
+		return tooLarge()
+	}
+	return err
 }
 
 func bindMultipartFiles(

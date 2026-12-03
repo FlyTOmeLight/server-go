@@ -232,6 +232,67 @@ func TestAllMultipartDoesNotHideMappingErrors(t *testing.T) {
 	}
 }
 
+func TestAllMultipartEnforcesBodyLimit(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		size     int
+		limit    int64
+		chunked  bool
+		wantCode int
+	}{
+		{name: "declared length", size: MaxMultipartBytes, wantCode: http.StatusRequestEntityTooLarge},
+		{name: "unknown length", size: MaxMultipartBytes, chunked: true, wantCode: http.StatusRequestEntityTooLarge},
+		{name: "custom limit rejects", size: 2048, limit: 1024, chunked: true, wantCode: http.StatusRequestEntityTooLarge},
+		{name: "within custom limit", size: 2048, limit: 4096, chunked: true, wantCode: http.StatusNoContent},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var parts bytes.Buffer
+			form := multipart.NewWriter(&parts)
+			if err := form.SetBoundary("test-boundary"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := form.CreateFormFile("file", "file.bin"); err != nil {
+				t.Fatal(err)
+			}
+			header := parts.String()
+			parts.Reset()
+			if err := form.Close(); err != nil {
+				t.Fatal(err)
+			}
+			body := io.MultiReader(
+				strings.NewReader(header),
+				strings.NewReader(strings.Repeat("x", test.size)),
+				strings.NewReader(parts.String()),
+			)
+			req := httptest.NewRequest(http.MethodPost, "/", body)
+			if !test.chunked {
+				req.ContentLength = int64(len(header) + test.size + parts.Len())
+			}
+			req.Header.Set("Content-Type", form.FormDataContentType())
+			req = WithMultipartBodyLimit(req, test.limit)
+			engine := gin.New()
+			engine.POST("/", func(c *core.Context) {
+				var request struct {
+					File *multipart.FileHeader `form:"file" binding:"required"`
+				}
+				if err := Bind(c, &request).All().Error(); err != nil {
+					errors.AbortWithError(c, err)
+					return
+				}
+				if request.File.Size != int64(test.size) {
+					t.Fatalf("parsed file size = %d, want %d", request.File.Size, test.size)
+				}
+				c.Status(http.StatusNoContent)
+			})
+			writer := httptest.NewRecorder()
+			engine.ServeHTTP(writer, req)
+			if writer.Code != test.wantCode {
+				t.Fatalf("multipart status = %d: %s, want %d", writer.Code, writer.Body, test.wantCode)
+			}
+		})
+	}
+}
+
 func TestSingleSourceBindingStillValidatesWholeRequest(t *testing.T) {
 	for _, source := range []string{"JSON", "Query", "URI"} {
 		t.Run(source, func(t *testing.T) {

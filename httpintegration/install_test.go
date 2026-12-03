@@ -204,7 +204,7 @@ func TestInstallInReleaseModeRequiresExplicitAuthentication(t *testing.T) {
 		config := &conf.Config{
 			RunMode: conf.RunModeRelease,
 			HTTPServer: conf.HTTPServerConfig{
-				AuthType: authType, PprofEnable: true, MetricsEnable: true, SwaggerEnable: true,
+				AuthType: authType, MetricsEnable: true, SwaggerEnable: true,
 			},
 		}
 		if err := Install(engine, config); err == nil || !strings.Contains(err.Error(), "release mode") {
@@ -225,6 +225,61 @@ func TestInstallInReleaseModeRequiresExplicitAuthentication(t *testing.T) {
 		if writer.Code != http.StatusOK || writer.Body.String() != "custom-user" {
 			t.Errorf("AuthType %q: status=%d body=%s", authType, writer.Code, writer.Body.String())
 		}
+	}
+}
+
+func TestInstallPprofRequiresSeparateListenerInReleaseMode(t *testing.T) {
+	for _, test := range []struct {
+		name, admin string
+		mode        string
+		wantPublic  bool
+		wantError   bool
+	}{
+		{name: "release without admin", mode: conf.RunModeRelease, wantError: true},
+		{name: "release with admin", mode: conf.RunModeRelease, admin: "127.0.0.1:9090"},
+		{name: "debug with public pprof", mode: conf.RunModeDebug, wantPublic: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			config := &conf.Config{
+				RunMode:    test.mode,
+				HTTPServer: conf.HTTPServerConfig{PprofEnable: true, AdminListen: test.admin},
+			}
+			engine := gin.New()
+			err := InstallWithAuth(engine, config, func(c *core.Context) { c.Next() })
+			if test.wantError {
+				if err == nil ||
+					!strings.Contains(err.Error(), "HTTPServer.AdminListen in release mode") ||
+					len(engine.Routes()) != 0 {
+					t.Fatalf(
+						"expected pprof installation to fail before installing routes: %v, %v",
+						err,
+						engine.Routes(),
+					)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := func(engine *core.Engine, want int) {
+				t.Helper()
+				writer := httptest.NewRecorder()
+				engine.ServeHTTP(writer, httptest.NewRequest(http.MethodGet, "/pprof/", nil))
+				if writer.Code != want {
+					t.Fatalf("pprof status = %d, want %d", writer.Code, want)
+				}
+			}
+			if test.wantPublic {
+				check(engine, http.StatusOK)
+			} else {
+				check(engine, http.StatusNotFound)
+				admin := gin.New()
+				if err := httpdiag.InstallAdmin(admin, config.HTTPServer); err != nil {
+					t.Fatal(err)
+				}
+				check(admin, http.StatusOK)
+			}
+		})
 	}
 }
 
