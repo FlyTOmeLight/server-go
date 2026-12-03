@@ -57,16 +57,18 @@ func (c *Config) clientOptions() (*options.ClientOptions, error) {
 		}
 		opts.SetHosts([]string{net.JoinHostPort(c.Host, strconv.Itoa(c.Port))})
 	}
-	if (c.User == "") != (c.Password == "") {
+	if c.URI == "" && (c.User == "") != (c.Password == "") {
 		return nil, errors.New("MongoDB Config.User and Config.Password must be provided together")
 	}
-	if c.User != "" || (c.AuthSource != "" && opts.Auth != nil) {
+	if c.User != "" || c.Password != "" || (c.AuthSource != "" && opts.Auth != nil) {
 		var auth options.Credential
 		if opts.Auth != nil {
 			auth = *opts.Auth
 		}
 		if c.User != "" {
 			auth.Username = c.User
+		}
+		if c.Password != "" {
 			auth.Password = c.Password
 			auth.PasswordSet = true
 		}

@@ -2,6 +2,7 @@ package console
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -38,9 +39,11 @@ func TestConsoleOversizedJSONRetainsIdempotentOutcome(t *testing.T) {
 	for _, test := range []struct {
 		name  string
 		limit int
+		gzip  bool
 	}{
 		{name: "default store limit", limit: idempotence.DefaultMaxBodyBytes},
 		{name: "store limit above Console limit", limit: 2 * maxConsoleResponseBytes},
+		{name: "gzip below store limit expands above Console limit", limit: idempotence.DefaultMaxBodyBytes, gzip: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			store := idempotence.NewWithOptions(idempotence.Options{MaxBodyBytes: test.limit})
@@ -49,10 +52,29 @@ func TestConsoleOversizedJSONRetainsIdempotentOutcome(t *testing.T) {
 			engine.Use(serrors.ErrorHandler(&conf.Config{AppCode: 731, RunMode: conf.RunModeRelease}))
 			engine.POST("/example/api/*any", Reverse(nil, 731, engine))
 			calls := 0
+			var compressed bytes.Buffer
+			if test.gzip {
+				writer := gzip.NewWriter(&compressed)
+				if err := json.NewEncoder(writer).
+					Encode(strings.Repeat("x", maxConsoleResponseBytes)); err != nil {
+					t.Fatal(err)
+				}
+				if err := writer.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if compressed.Len() >= 1<<20 || compressed.Len() >= test.limit {
+					t.Fatalf("compressed fixture is too large: %d bytes", compressed.Len())
+				}
+			}
 			engine.POST("/example/internal/v1/Create", func(c *core.Context) {
 				c.Set(constants.KeyUserID, "user")
 			}, middleware.Idempotent(store, func(c *core.Context) {
 				calls++
+				if test.gzip {
+					c.Header("Content-Encoding", "gzip")
+					c.Data(http.StatusOK, "application/json", compressed.Bytes())
+					return
+				}
 				c.JSON(http.StatusCreated, strings.Repeat("x", maxConsoleResponseBytes))
 			}))
 			send := func() *httptest.ResponseRecorder {

@@ -42,6 +42,40 @@ DELIMITER ;
 	require.Error(t, err)
 }
 
+func TestSplitMySQLCompoundStatements(t *testing.T) {
+	body := `CREATE TRIGGER audit_insert BEFORE INSERT ON items FOR EACH ROW
+BEGIN
+	IF NEW.label IS NULL THEN
+		SET NEW.label = 'delimiter // stays quoted';
+	END IF;
+END`
+	statements, err := splitMySQLStatements("  delimiter //\r\n"+body+"//\r\nDELIMITER ;\nSELECT 1;", "")
+	require.NoError(t, err)
+	require.Equal(t, []string{body, "SELECT 1"}, statements)
+
+	for _, tc := range []struct{ script, message string }{
+		{script: "SELECT 1;\n" + body + ";\nSELECT 2;", message: "BEGIN ... END body requires a custom DELIMITER"},
+		{script: "BEGIN NOT ATOMIC SELECT 1; END;", message: "BEGIN NOT ATOMIC body requires a custom DELIMITER"},
+		{script: "CREATE PROCEDURE p() IF 1 THEN SELECT 1; END IF;", message: "compound routine body requires a custom DELIMITER"},
+		{script: "DELIMITER", message: "unsupported MySQL DELIMITER"},
+		{script: "DELIMITER // -- annotation", message: "unsupported MySQL DELIMITER"},
+		{script: "DELIMITER word\n" + body + "word", message: "unsupported MySQL DELIMITER"},
+		{script: "DELIMITER /\n" + body + "/", message: "unsupported MySQL DELIMITER"},
+		{script: "DELIMITER //\n" + body + ";", message: "unterminated MySQL statement"},
+		{script: "DELIMITER //\n" + body + ";\nDELIMITER ;", message: "before the current statement was terminated"},
+	} {
+		statements, err := splitMySQLStatements(tc.script, "")
+		require.ErrorContains(t, err, tc.message)
+		require.Nil(t, statements)
+	}
+	statements, err = splitMySQLStatements("BEGIN WORK; SELECT 'BEGIN'; COMMIT;", "")
+	require.NoError(t, err)
+	require.Equal(t, []string{"BEGIN WORK", "SELECT 'BEGIN'", "COMMIT"}, statements)
+	statements, err = splitMySQLStatements("CREATE TABLE event (begin INT);", "")
+	require.NoError(t, err)
+	require.Equal(t, []string{"CREATE TABLE event (begin INT)"}, statements)
+}
+
 func TestMySQLMigrationScriptsAndHistory(t *testing.T) {
 	dsn := os.Getenv("SERVER_GO_TEST_MYSQL_DSN")
 	if dsn == "" {
@@ -60,9 +94,16 @@ func TestMySQLMigrationScriptsAndHistory(t *testing.T) {
 	migration := Migration{
 		Version: 1, Name: "items",
 		UpSQL: `CREATE TABLE migration_items (label VARCHAR(64) PRIMARY KEY);
-		INSERT INTO migration_items VALUES ('semi;colon');
-		INSERT INTO migration_items VALUES ('second');`,
-		DownSQL: `DELETE FROM migration_items WHERE label = 'semi;colon';
+		DELIMITER //
+		CREATE PROCEDURE migration_add_label()
+		BEGIN
+			INSERT INTO migration_items VALUES ('semi;colon');
+			INSERT INTO migration_items VALUES ('second');
+		END//
+		DELIMITER ;
+		CALL migration_add_label();`,
+		DownSQL: `DROP PROCEDURE migration_add_label;
+		DELETE FROM migration_items WHERE label = 'semi;colon';
 		DROP TABLE migration_items;`,
 	}
 	runner, err := New(pool, "mysql", WithMigrations(migration))
@@ -76,6 +117,7 @@ func TestMySQLMigrationScriptsAndHistory(t *testing.T) {
 		WHERE table_schema = DATABASE() AND table_name IN ('schema_migrations', 'migration_items')`).Scan(&count))
 	require.Zero(t, count, "migration test requires a clean database and Status must not create history")
 	t.Cleanup(func() {
+		_, _ = pool.Exec("DROP PROCEDURE IF EXISTS migration_add_label")
 		_, _ = pool.Exec("DROP TABLE IF EXISTS migration_items")
 		_, _ = pool.Exec("DROP TABLE IF EXISTS schema_migrations")
 	})

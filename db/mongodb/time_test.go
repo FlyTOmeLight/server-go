@@ -55,6 +55,29 @@ func TestTimeBSON(t *testing.T) {
 		require.Equal(t, created.Truncate(time.Millisecond), time.Time(decoded.CreatedAt))
 	})
 
+	t.Run("read v1 empty document as zero time", func(t *testing.T) {
+		// The v1 encoder wrote the non-pointer zero value as {"created_at": {}}.
+		legacy := []byte("\x16\x00\x00\x00\x03created_at\x00\x05\x00\x00\x00\x00\x00")
+		decoded := document{CreatedAt: Time(created)}
+		require.NoError(t, bson.Unmarshal(legacy, &decoded))
+		require.Zero(t, decoded.CreatedAt)
+		mapped := map[string]Time{}
+		require.NoError(t, bson.Unmarshal(legacy, &mapped))
+		require.Equal(t, map[string]Time{"created_at": {}}, mapped)
+
+		nonempty, err := bson.Marshal(bson.M{"value": 1})
+		require.NoError(t, err)
+		for _, data := range [][]byte{
+			nonempty, {5, 0, 0, 0}, {6, 0, 0, 0, 0}, {5, 0, 0, 0, 0, 0}, {5, 0, 0, 0, 1},
+		} {
+			require.ErrorContains(
+				t,
+				decoded.CreatedAt.UnmarshalBSONValue(byte(bson.TypeEmbeddedDocument), data),
+				"empty legacy BSON document",
+			)
+		}
+	})
+
 	t.Run("reject unsupported types", func(t *testing.T) {
 		data, err := bson.Marshal(bson.M{"created_at": "2025-01-09"})
 		require.NoError(t, err)

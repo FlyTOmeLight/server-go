@@ -47,3 +47,33 @@ func TestConfigClientOptions(t *testing.T) {
 		require.Equal(t, time.Second, *opts.ConnectTimeout)
 	})
 }
+
+func TestConfigURIAuthenticationOverrides(t *testing.T) {
+	for _, tc := range []struct {
+		name, user, password, replicaSet       string
+		wantUser, wantPassword, wantReplicaSet string
+	}{
+		{name: "URI only", wantUser: "uri-user", wantPassword: "uri-pass", wantReplicaSet: "uri-rs"},
+		{name: "username only", user: "app-user", wantUser: "app-user", wantPassword: "uri-pass", wantReplicaSet: "uri-rs"},
+		{name: "password only", password: "app-pass", wantUser: "uri-user", wantPassword: "app-pass", wantReplicaSet: "uri-rs"},
+		{name: "replica set only", replicaSet: "app-rs", wantUser: "uri-user", wantPassword: "uri-pass", wantReplicaSet: "app-rs"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{
+				URI:        "mongodb://uri-user:uri-pass@host/app?authSource=admin&replicaSet=uri-rs",
+				DB:         "app",
+				Collection: "items",
+				User:       tc.user,
+				Password:   tc.password,
+				ReplicaSet: tc.replicaSet,
+			}
+			opts, err := cfg.clientOptions()
+			require.NoError(t, err)
+			require.Equal(t, tc.wantUser, opts.Auth.Username)
+			require.Equal(t, tc.wantPassword, opts.Auth.Password)
+			require.True(t, opts.Auth.PasswordSet)
+			require.Equal(t, "admin", opts.Auth.AuthSource)
+			require.Equal(t, tc.wantReplicaSet, *opts.ReplicaSet)
+		})
+	}
+}

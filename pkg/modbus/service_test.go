@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -157,6 +158,103 @@ func TestStopCancelsRegisterAPIAndRetainsCompletionAfterTimeout(t *testing.T) {
 	defer cancel()
 	if err := service.Stop(stopCtx); err != nil {
 		t.Fatalf("second Stop lost worker completion: %v", err)
+	}
+}
+
+func TestConcurrentStopAndCloseDrainActiveConnections(t *testing.T) {
+	entered, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	releaseWorker := sync.OnceFunc(func() { close(release) })
+	service := NewDefaultModbusService("127.0.0.1", 0, registerFunc(
+		func(ctx context.Context, _ uint8, register int) (any, error) {
+			if register != 0 {
+				return uint16(42), nil
+			}
+			close(entered)
+			<-ctx.Done()
+			close(canceled)
+			<-release
+			return nil, ctx.Err()
+		},
+	))
+	startTestService(t, service)
+	defer releaseWorker()
+	longCall := dialTestService(t, service)
+	if _, err := longCall.Write(readRequest(0).Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("register worker did not start")
+	}
+	var idle []net.Conn
+	for range 8 {
+		conn := dialTestService(t, service)
+		if _, err := conn.Write(readRequest(1).Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		readResponse(t, conn)
+		idle = append(idle, conn)
+	}
+	service.mu.Lock()
+	active := len(service.activeConns)
+	service.mu.Unlock()
+	if active != len(idle)+1 {
+		t.Fatalf("tracked %d active connections, want %d", active, len(idle)+1)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	const stopCallers = 4
+	results := make(chan error, stopCallers+1)
+	beginStop := make(chan struct{})
+	for range stopCallers {
+		go func() {
+			<-beginStop
+			results <- service.Stop(ctx)
+		}()
+	}
+	go func() {
+		<-beginStop
+		results <- service.Close()
+	}()
+	for _, conn := range idle[:len(idle)/2] {
+		go func() {
+			<-beginStop
+			_ = conn.Close()
+		}()
+	}
+	close(beginStop)
+	select {
+	case <-canceled:
+	case <-ctx.Done():
+		t.Fatal("Stop did not cancel the active register call")
+	}
+	for _, conn := range append(idle[len(idle)/2:], longCall) {
+		if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			t.Fatalf("connection remained open during shutdown: %v", err)
+		}
+	}
+	select {
+	case err := <-results:
+		t.Fatalf("Stop returned before the active worker exited: %v", err)
+	default:
+	}
+	releaseWorker()
+	for range stopCallers + 1 {
+		select {
+		case err := <-results:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal("concurrent Stop did not finish after the worker exited")
+		}
+	}
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	if len(service.activeConns) != 0 {
+		t.Fatalf("shutdown retained %d active connections", len(service.activeConns))
 	}
 }
 

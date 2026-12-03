@@ -6,8 +6,10 @@ import (
 	"crypto/tls"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net"
 	"net/url"
+	"regexp"
 	"strconv"
 	"time"
 
@@ -74,39 +76,55 @@ func newClickHouse(ctx context.Context, config *db.Config) (*db.DB, error) {
 		} else {
 			conn, err = dialer.DialContext(dialCtx, "tcp", address)
 		}
-		if startup, ok := dialCtx.(*startupPing); ok && err == nil {
-			// Native handshake and ping reads can block after the socket is open.
+		if startup, ok := dialCtx.(*startupQuery); ok && err == nil {
+			// Native handshake and query reads can block after the socket is open.
 			stop := context.AfterFunc(dialCtx, func() { _ = conn.Close() })
 			startup.connections = append(startup.connections, startupConn{Conn: conn, stop: stop})
 		}
 		return conn, err
 	}
 	pool := sql.OpenDB(chdriver.Connector(options))
-	ping := &startupPing{Context: ctx}
-	pingErr := pool.PingContext(ping)
-	for i, conn := range ping.connections {
-		conn.stop()
-		if pingErr != nil || i < len(ping.connections)-1 {
+	return openClickHouse(ctx, pool, dsn)
+}
+
+// openClickHouse takes ownership of pool, including on failure.
+func openClickHouse(ctx context.Context, pool *sql.DB, dsn string) (*db.DB, error) {
+	startup := &startupQuery{Context: ctx}
+	var version string
+	err := pool.QueryRowContext(startup, "SELECT version()").Scan(&version)
+	for i, conn := range startup.connections {
+		if !conn.stop() || err != nil || i < len(startup.connections)-1 {
 			_ = conn.Close()
 		}
 	}
-	if pingErr != nil {
-		if ctx.Err() != nil {
-			pingErr = errors.Join(ctx.Err(), pingErr)
-		}
-		return nil, errors.Join(pingErr, pool.Close())
+	if err := errors.Join(err, ctx.Err()); err != nil {
+		return nil, errors.Join(fmt.Errorf("query ClickHouse server version: %w", err), pool.Close())
 	}
-	database, err := gorm.Open(
-		clickhouse.New(clickhouse.Config{DSN: dsn, Conn: pool, SkipInitializeWithVersion: true}),
-		db.NewDriverGORMConfig("clickhouse", false),
-	)
+	config := clickhouseVersionConfig(version)
+	config.DSN, config.Conn = dsn, pool
+	dialector := &clickhouse.Dialector{Config: &config, Version: version}
+	database, err := gorm.Open(dialector, db.NewDriverGORMConfig("clickhouse", false))
 	if err != nil {
 		return nil, errors.Join(err, pool.Close())
 	}
 	return database, nil
 }
 
-type startupPing struct {
+// Match the capability cutoffs in gorm.io/driver/clickhouse's Initialize.
+var clickhouseReleaseVersion = regexp.MustCompile(`^v?(\d+(?:\.\d+)*)(?:\+[0-9A-Za-z~\x2d]+(?:\.[0-9A-Za-z~\x2d]+)*)?$`)
+
+func clickhouseVersionConfig(version string) clickhouse.Config {
+	config := clickhouse.Config{SkipInitializeWithVersion: true}
+	if match := clickhouseReleaseVersion.FindStringSubmatch(version); match != nil {
+		var major, minor int
+		_, _ = fmt.Sscanf(match[1], "%d.%d", &major, &minor)
+		config.DontSupportRenameColumn = major < 20 || major == 20 && minor < 4
+		config.DontSupportColumnPrecision = major < 21 || major == 21 && minor < 11
+	}
+	return config
+}
+
+type startupQuery struct {
 	context.Context
 	connections []startupConn
 }

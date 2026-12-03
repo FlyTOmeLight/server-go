@@ -24,19 +24,29 @@ const maxConsoleResponseBytes = 8 << 20
 var errConsoleResponseTooLarge = errors.New("Console response exceeds size limit")
 
 type captureWriter struct {
-	target    gin.ResponseWriter
-	header    http.Header
-	body      bytes.Buffer
-	status    int
-	streaming bool
-	oversized bool
+	target      gin.ResponseWriter
+	header      http.Header
+	body        bytes.Buffer
+	status      int
+	streaming   bool
+	oversized   bool
+	gzipChecked bool
+	gzipBody    []byte
+	gzipErr     error
 }
 
 func (w *captureWriter) Header() http.Header { return w.header }
 
 func (w *captureWriter) Unwrap() http.ResponseWriter { return w.target }
 
-func (w *captureWriter) ResponseTruncated() bool { return w.oversized }
+// ResponseTruncated is called by idempotence after the handler writes its response.
+func (w *captureWriter) ResponseTruncated() bool {
+	if w.streaming {
+		return false
+	}
+	_, err := w.responseBody()
+	return err != nil
+}
 
 func (w *captureWriter) CloseNotify() <-chan bool { return w.target.CloseNotify() }
 
@@ -84,6 +94,7 @@ func (w *captureWriter) WriteString(s string) (int, error) {
 }
 
 func (w *captureWriter) fits(size int) bool {
+	w.gzipChecked, w.gzipBody, w.gzipErr = false, nil, nil
 	if w.oversized {
 		return false
 	}
@@ -107,24 +118,37 @@ func (w *captureWriter) copyHeaders() {
 	}
 }
 
-func (w *captureWriter) respond(appCode int) error {
+func (w *captureWriter) responseBody() ([]byte, error) {
 	if w.oversized {
-		return errConsoleResponseTooLarge
+		return nil, errConsoleResponseTooLarge
 	}
-	body := w.body.Bytes()
-	if strings.EqualFold(w.header.Get("Content-Encoding"), "gzip") {
-		reader, err := gzip.NewReader(&w.body)
-		if err != nil {
-			return err
-		}
-		defer reader.Close()
-		body, err = io.ReadAll(io.LimitReader(reader, maxConsoleResponseBytes+1))
-		if err != nil {
-			return err
-		}
-		if len(body) > maxConsoleResponseBytes {
-			return errConsoleResponseTooLarge
-		}
+	if !strings.EqualFold(w.header.Get("Content-Encoding"), "gzip") {
+		return w.body.Bytes(), nil
+	}
+	if !w.gzipChecked {
+		w.gzipBody, w.gzipErr = decodeGzip(w.body.Bytes())
+		w.gzipChecked = true
+	}
+	return w.gzipBody, w.gzipErr
+}
+
+func decodeGzip(compressed []byte) ([]byte, error) {
+	reader, err := gzip.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+	body, err := io.ReadAll(io.LimitReader(reader, maxConsoleResponseBytes+1))
+	if len(body) > maxConsoleResponseBytes {
+		return nil, errConsoleResponseTooLarge
+	}
+	return body, err
+}
+
+func (w *captureWriter) respond(appCode int) error {
+	body, err := w.responseBody()
+	if err != nil {
+		return err
 	}
 	response, err := w.envelope(body, appCode)
 	if err != nil {

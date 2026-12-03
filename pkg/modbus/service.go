@@ -39,7 +39,7 @@ type DefaultModbusService struct {
 	options     ServiceOptions
 	mu          sync.Mutex
 	listener    net.Listener
-	connections map[net.Conn]struct{}
+	activeConns map[net.Conn]struct{}
 	workers     sync.WaitGroup
 	cancel      context.CancelFunc
 	done        chan struct{}
@@ -67,7 +67,7 @@ func NewDefaultModbusServiceWithOptions(
 	}
 	return &DefaultModbusService{
 		api: api, address: address, port: port, options: options,
-		connections: make(map[net.Conn]struct{}),
+		activeConns: make(map[net.Conn]struct{}),
 	}
 }
 
@@ -140,9 +140,17 @@ func (svc *DefaultModbusService) Stop(ctx context.Context) error {
 	}
 }
 
+// Close stops the service and waits for its connection handlers to exit.
+func (svc *DefaultModbusService) Close() error {
+	return svc.Stop(context.Background())
+}
+
 func (svc *DefaultModbusService) shutdown() {
 	svc.mu.Lock()
 	defer svc.mu.Unlock()
+	if svc.closed {
+		return
+	}
 	svc.closed = true
 	if svc.cancel != nil {
 		svc.cancel()
@@ -150,13 +158,15 @@ func (svc *DefaultModbusService) shutdown() {
 	if svc.listener != nil {
 		_ = svc.listener.Close()
 	}
-	for connection := range svc.connections {
+	for connection := range svc.activeConns {
 		_ = connection.Close()
 	}
 }
 
 func (svc *DefaultModbusService) accept(ctx context.Context, listener net.Listener) {
+	stopShutdown := context.AfterFunc(ctx, svc.shutdown)
 	defer func() {
+		stopShutdown()
 		svc.shutdown()
 		svc.workers.Wait()
 		close(svc.done)
@@ -177,12 +187,12 @@ func (svc *DefaultModbusService) accept(ctx context.Context, listener net.Listen
 			_ = connection.Close()
 			return
 		}
-		if len(svc.connections) >= svc.options.MaxConnections {
+		if len(svc.activeConns) >= svc.options.MaxConnections {
 			svc.mu.Unlock()
 			_ = connection.Close()
 			continue
 		}
-		svc.connections[connection] = struct{}{}
+		svc.activeConns[connection] = struct{}{}
 		svc.workers.Add(1)
 		svc.mu.Unlock()
 		go svc.serveConnection(ctx, connection)
@@ -195,7 +205,7 @@ func (svc *DefaultModbusService) serveConnection(ctx context.Context, connection
 		svc.mu.Lock()
 		defer svc.mu.Unlock()
 		_ = connection.Close()
-		delete(svc.connections, connection)
+		delete(svc.activeConns, connection)
 	}()
 	var header [mbapHeaderSize]byte
 	var body [maxMBAPLength]byte

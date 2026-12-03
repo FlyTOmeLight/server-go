@@ -20,10 +20,15 @@ func (t Time) MarshalBSONValue() (byte, []byte, error) {
 	return byte(bson.TypeInt64), bsoncore.AppendInt64(nil, value.UnixNano()), nil
 }
 
-// UnmarshalBSONValue accepts Unix nanoseconds, BSON DateTime milliseconds, and Null.
+// UnmarshalBSONValue accepts Unix nanoseconds, BSON DateTime, Null, and legacy empty documents.
 func (t *Time) UnmarshalBSONValue(bt byte, data []byte) error {
 	switch bson.Type(bt) {
 	case bson.TypeNull:
+		*t = Time{}
+	case bson.TypeEmbeddedDocument:
+		if string(data) != "\x05\x00\x00\x00\x00" {
+			return errors.New("mongodb.Time: expected an empty legacy BSON document")
+		}
 		*t = Time{}
 	case bson.TypeInt64:
 		nanos, _, ok := bsoncore.ReadInt64(data)
