@@ -469,7 +469,7 @@ func TestPoolSubmissionErrorReachesHandler(t *testing.T) {
 		if !errors.Is(err, ants.ErrPoolClosed) {
 			t.Fatalf("handler received %v", err)
 		}
-	default:
+	case <-time.After(time.Second):
 		t.Fatal("pool submission error was not reported")
 	}
 }
@@ -617,9 +617,16 @@ func TestSchedulerErrorsUseContextLoggerByDefault(t *testing.T) {
 	if err := manager.Exec(ctx); !errors.Is(err, failure) {
 		t.Fatalf("Exec returned %v", err)
 	}
-	data, err := os.ReadFile(path)
-	if err != nil || !strings.Contains(string(data), failure.Error()) {
-		t.Fatalf("context log=%q, error=%v", data, err)
+	deadline := time.Now().Add(time.Second)
+	for {
+		data, err := os.ReadFile(path)
+		if err == nil && strings.Contains(string(data), failure.Error()) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("context log=%q, error=%v", data, err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

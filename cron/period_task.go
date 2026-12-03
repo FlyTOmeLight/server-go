@@ -239,7 +239,7 @@ func (m *TaskManager) discardUnpublishedTask(ctx context.Context, task *managedT
 
 func (m *TaskManager) SyncTasks(ctx context.Context, tasks map[string]*PeriodTask, syncErr error) error {
 	err := m.syncTasks(ctx, tasks, syncErr)
-	m.reportError(err)
+	m.reportAsync(err)
 	return err
 }
 
@@ -452,7 +452,7 @@ func (m *TaskManager) closeTasks(ctx context.Context) error {
 
 func (m *TaskManager) Exec(ctx context.Context) error {
 	err := m.execute(ctx)
-	m.reportError(err)
+	m.reportAsync(err)
 	return err
 }
 

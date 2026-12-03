@@ -3,7 +3,9 @@ package mongodb
 import (
 	"errors"
 	"net"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -74,6 +76,8 @@ func (c *Config) clientOptions() (*options.ClientOptions, error) {
 		}
 		if c.AuthSource != "" {
 			auth.AuthSource = c.AuthSource
+		} else if auth.AuthSource == "" && c.URI != "" {
+			auth.AuthSource = uriAuthSource(c.URI)
 		}
 		opts.SetAuth(auth)
 	}
@@ -105,4 +109,17 @@ func (c *Config) clientOptions() (*options.ClientOptions, error) {
 		return nil, err
 	}
 	return opts, nil
+}
+
+func uriAuthSource(rawURI string) string {
+	parsed, err := url.Parse(rawURI)
+	if err != nil {
+		return ""
+	}
+	for key, values := range parsed.Query() {
+		if strings.EqualFold(key, "authSource") && len(values) > 0 && values[0] != "" {
+			return values[0]
+		}
+	}
+	return ""
 }

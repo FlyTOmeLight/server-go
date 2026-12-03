@@ -110,7 +110,7 @@ func TestSyncHandlerFailurePreservesExistingTasks(t *testing.T) {
 					(duplicate && !strings.Contains(err.Error(), "multiple sync handlers")) {
 					t.Fatalf("handler received %v", err)
 				}
-			default:
+			case <-time.After(time.Second):
 				t.Fatal("source error was not reported")
 			}
 		})
@@ -149,7 +149,7 @@ func TestSyncTaskFailuresDoNotBlockHealthyTasksOrDeletion(t *testing.T) {
 		if got != err {
 			t.Fatalf("handler received %v; want %v", got, err)
 		}
-	default:
+	case <-time.After(time.Second):
 		t.Fatal("sync task errors were not reported")
 	}
 	select {
@@ -443,5 +443,38 @@ func TestSyncCanReinitializeSameTaskAfterFailedInitCleanup(t *testing.T) {
 				t.Fatalf("reinitialized task not running: %s", period.Status())
 			}
 		})
+	}
+}
+
+func TestTaskStartSyncTasksErrorHandlerCanStop(t *testing.T) {
+	ctx := t.Context()
+	manager := newStartedTaskManager(t, ctx, true)
+	stoppedByHandler := make(chan error, 1)
+	manager.SetErrorHandler(func(error) {
+		stoppedByHandler <- manager.Stop(context.Background())
+	})
+	var triggered atomic.Bool
+	task := &testTask{
+		name: "sync-from-worker",
+		start: func(ctx context.Context) error {
+			if triggered.CompareAndSwap(false, true) {
+				_ = manager.SyncTasks(ctx, nil, errors.New("sync failed inside worker"))
+			}
+			return nil
+		},
+	}
+	if err := manager.Add(ctx, NewPeriodTask(task, nil, AutoUpdate, true)); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-stoppedByHandler:
+		if err != nil {
+			t.Fatalf("Stop from SyncTasks error handler returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop from SyncTasks error handler deadlocked")
 	}
 }

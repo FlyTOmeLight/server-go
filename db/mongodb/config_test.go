@@ -77,3 +77,25 @@ func TestConfigURIAuthenticationOverrides(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigURIAuthSourcePreservedWithSeparateCredentials(t *testing.T) {
+	cfg := Config{
+		URI:        "mongodb://host:27017/app?authSource=customdb",
+		DB:         "app",
+		Collection: "items",
+		User:       "app-user",
+		Password:   "app-pass",
+	}
+	opts, err := cfg.clientOptions()
+	require.NoError(t, err)
+	require.NotNil(t, opts.Auth)
+	require.Equal(t, "app-user", opts.Auth.Username)
+	require.Equal(t, "app-pass", opts.Auth.Password)
+	require.True(t, opts.Auth.PasswordSet)
+	require.Equal(t, "customdb", opts.Auth.AuthSource)
+
+	cfg.AuthSource = "override-db"
+	opts, err = cfg.clientOptions()
+	require.NoError(t, err)
+	require.Equal(t, "override-db", opts.Auth.AuthSource)
+}

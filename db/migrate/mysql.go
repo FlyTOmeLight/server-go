@@ -19,6 +19,7 @@ func splitMySQLStatements(script, sqlMode string) ([]string, error) {
 	firstWord, previous := "", ""
 	createHeader := false
 	routine := false
+	bodyStarted := false
 	for i := 0; i < len(script); {
 		remaining := script[i:]
 		if strings.HasPrefix(remaining, delimiter) {
@@ -28,7 +29,7 @@ func splitMySQLStatements(script, sqlMode string) ([]string, error) {
 			i += len(delimiter)
 			start, hasSQL = i, false
 			firstWord, previous = "", ""
-			createHeader, routine = false, false
+			createHeader, routine, bodyStarted = false, false, false
 			continue
 		}
 		const command = "DELIMITER"
@@ -95,6 +96,14 @@ func splitMySQLStatements(script, sqlMode string) ([]string, error) {
 				switch word {
 				case "PROCEDURE", "FUNCTION", "TRIGGER", "EVENT":
 					routine = routine || createHeader
+				case "RETURN", "SELECT", "SET", "INSERT", "UPDATE", "DELETE", "DO", "CALL":
+					if routine && !bodyStarted {
+						bodyStarted = true
+					}
+				case "REPLACE":
+					if routine && !bodyStarted && !createHeader {
+						bodyStarted = true
+					}
 				case "BEGIN":
 					if routine || firstWord == "" && hasSQL {
 						return nil, errors.New(
@@ -102,8 +111,10 @@ func splitMySQLStatements(script, sqlMode string) ([]string, error) {
 						)
 					}
 				case "IF", "CASE", "LOOP", "WHILE", "REPEAT":
-					if routine && previous != "PROCEDURE" && previous != "FUNCTION" &&
-						previous != "TRIGGER" && previous != "EVENT" {
+					if routine && !bodyStarted && previous != "PROCEDURE" &&
+						previous != "FUNCTION" &&
+						previous != "TRIGGER" &&
+						previous != "EVENT" {
 						return nil, errors.New(
 							"MySQL compound routine body requires a custom DELIMITER",
 						)

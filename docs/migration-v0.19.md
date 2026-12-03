@@ -55,11 +55,11 @@ t.Cleanup(func() {
 
 ## 8. SQL 初始化、连接配置与迁移
 
-- MySQL 和 ClickHouse 初始化与版本探测均使用传入的 `ctx` 并透传 `ServerVersion`（保留上游驱动的版本兼容分支）；MySQL 默认保留 `Loc=time.Local` 以兼容存量 `DATETIME`，如需 UTC 可通过 `TimeZone` 或 `DSNParams["loc"]` 显式配置。使用 `db.NewDB` 或 `db.Module` 时为初始化分配明确的预算。
+- MySQL 和 ClickHouse 初始化与版本探测均使用传入的 `ctx` 并透传 `ServerVersion`（保留上游驱动的版本兼容分支）；MySQL 默认保留 `Loc=time.Local` 以兼容存量 `DATETIME`，如需 UTC 可通过 `TimeZone` 或 `DSNParams`（如 `DSNParams = "loc=UTC"`）显式配置。使用 `db.NewDB` 或 `db.Module` 时为初始化分配明确的预算。
 - SQLite 内存库（含 `file::memory:?cache=shared` 等共享内存 DSN）在未设 `MaxOpenConns` 时默认用单连接且不注入 WAL。可写文件库默认启用 WAL 与 `_busy_timeout=5000` 毫秒，显式 DSN 参数优先（不再强制默认 `_txlock=immediate`，避免并发只读事务争抢写锁，需要时可在 DSN 中显式指定）。部署文件库时确认数据库目录允许创建 WAL 所需的文件。
 - GaussDB 通过 SQLSTATE 映射约束错误。`AIBaseDialector` 转发 GORM 方言的 `Apply` 和 `Translate`，已有方言配置与错误翻译可继续生效。`db.UTCTime.Value()` 交给 SQL 驱动的时间已转为 UTC。
 - PostgreSQL、Kingbase 和 GaussDB 的拆分连接配置支持 `SSLMode` 和 `TimeZone`，默认值分别为 `disable` 和 `Asia/Shanghai`。数据库允许免密连接时可省略 `Password`。PostgreSQL 提供完整 `DSN` 时，以 DSN 为准。
-- MySQL 迁移按会话 SQL 模式拆分多语句脚本，并识别 `DELIMITER` 与 `BEGIN...END` 复合语句边界（无需在 DSN 中开启 `multiStatements`）。MySQL DDL 有隐式提交，脚本应考虑中途失败后的恢复。新建 MySQL 历史表用 `DATETIME(6)`。在空库上调用 `Status(ctx)` 只查询并列出待应用迁移，历史表由 `Up` 等写操作创建。
+- MySQL 迁移按会话 SQL 模式拆分多语句脚本，无需在 DSN 中开启 `multiStatements`；包含 `BEGIN...END`、`IF`、`CASE`、`LOOP`、`WHILE`、`REPEAT` 等复合语句体的存储过程/触发器/函数迁移脚本必须显式声明自定义 `DELIMITER`（单语句例程内的标量 `RETURN IF(...)` / `CASE` 表达式保持兼容）。MySQL DDL 有隐式提交，脚本应考虑中途失败后的恢复。新建 MySQL 历史表用 `DATETIME(6)`。在空库上调用 `Status(ctx)` 只查询并列出待应用迁移，历史表由 `Up` 等写操作创建。
 
 ## 9. Redis、Modbus 和通用数据结构
 

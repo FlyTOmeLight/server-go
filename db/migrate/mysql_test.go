@@ -74,6 +74,16 @@ END`
 	statements, err = splitMySQLStatements("CREATE TABLE event (begin INT);", "")
 	require.NoError(t, err)
 	require.Equal(t, []string{"CREATE TABLE event (begin INT)"}, statements)
+	scalarRoutine := "CREATE FUNCTION f(x INT) RETURNS INT DETERMINISTIC RETURN IF(x > 0, 1, 0);\n" +
+		"CREATE FUNCTION g(x INT) RETURNS INT DETERMINISTIC RETURN CASE WHEN x > 0 THEN 1 ELSE 0 END;\n" +
+		"CREATE PROCEDURE p_scalar() SELECT IF(1 = 1, 'a', 'b');"
+	statements, err = splitMySQLStatements(scalarRoutine, "")
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		"CREATE FUNCTION f(x INT) RETURNS INT DETERMINISTIC RETURN IF(x > 0, 1, 0)",
+		"CREATE FUNCTION g(x INT) RETURNS INT DETERMINISTIC RETURN CASE WHEN x > 0 THEN 1 ELSE 0 END",
+		"CREATE PROCEDURE p_scalar() SELECT IF(1 = 1, 'a', 'b')",
+	}, statements)
 }
 
 func TestMySQLMigrationScriptsAndHistory(t *testing.T) {
