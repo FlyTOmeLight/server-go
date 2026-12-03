@@ -474,6 +474,129 @@ func TestPoolSubmissionErrorReachesHandler(t *testing.T) {
 	}
 }
 
+func TestScheduledErrorHandlerCanStopManager(t *testing.T) {
+	failure := errors.New("scheduled sync failure")
+	manager, err := NewTaskManager(time.Second, 1, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := manager.Stop(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := manager.RegisterSyncHandler(func(context.Context) (map[string]*PeriodTask, error) {
+		return nil, failure
+	}); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	manager.SetErrorHandler(func(err error) {
+		if errors.Is(err, failure) {
+			done <- manager.Stop(context.Background())
+		}
+	})
+	if err := manager.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("scheduled error handler could not stop its manager")
+	}
+}
+
+func TestWorkerErrorHandlerCanStopManager(t *testing.T) {
+	for _, panicInStart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("panic=%v", panicInStart), func(t *testing.T) {
+			ctx := t.Context()
+			manager := newStartedTaskManager(t, ctx, false)
+			failure := errors.New("worker start failed")
+			for _, name := range []string{"first", "second"} {
+				task := &testTask{name: name, start: func(context.Context) error {
+					if panicInStart {
+						panic(failure)
+					}
+					return failure
+				}}
+				if err := manager.Add(ctx, NewPeriodTask(task, nil, AutoUpdate, true)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stopped := make(chan error, 1)
+			manager.SetErrorHandler(func(err error) {
+				if errors.Is(err, failure) || strings.Contains(err.Error(), failure.Error()) {
+					stopErr := manager.Stop(context.Background())
+					select {
+					case stopped <- stopErr:
+					default:
+					}
+				}
+			})
+			execDone := make(chan struct{})
+			go func() {
+				defer close(execDone)
+				_ = manager.Exec(ctx)
+			}()
+			select {
+			case err := <-stopped:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal(
+					"worker error handler could not stop its manager while Exec had more tasks to submit",
+				)
+			}
+			<-execDone
+		})
+	}
+}
+
+func TestCleanupErrorHandlerCanRetryStop(t *testing.T) {
+	ctx := t.Context()
+	manager := newStartedTaskManager(t, ctx, false)
+	failure := errors.New("cleanup failed")
+	var attempts atomic.Int32
+	task := &testTask{name: "cleanup", stop: func(context.Context) error {
+		if attempts.Add(1) <= 2 {
+			return failure
+		}
+		return nil
+	}}
+	if err := manager.Add(ctx, NewPeriodTask(task, nil, AutoUpdate, true)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	manager.SetErrorHandler(func(error) {
+		done <- manager.Stop(context.Background())
+	})
+	stopCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if err := manager.Stop(stopCtx); !errors.Is(err, failure) {
+		t.Fatalf("first Stop returned %v", err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, failure) {
+			t.Fatalf("callback retry returned %v", err)
+		}
+	case <-stopCtx.Done():
+		t.Fatal("cleanup error handler could not retry Stop")
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Fatalf("cleanup ran %d times, want the initial attempt and one callback retry", got)
+	}
+	if err := manager.Stop(stopCtx); err != nil {
+		t.Fatalf("final Stop returned %v", err)
+	}
+}
+
 func TestSchedulerErrorsUseContextLoggerByDefault(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "scheduler.log")
 	log, err := logger.NewLogger(

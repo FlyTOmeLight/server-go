@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -43,11 +44,57 @@ func TestSQLiteMemoryPoolLimit(t *testing.T) {
 		{dsn: "file:w3-explicit?mode=memory&cache=shared", limit: 3, want: 3},
 	} {
 		t.Run(test.dsn, func(t *testing.T) {
+			dsn, memory, err := sqliteDSN(test.dsn)
+			require.NoError(t, err)
+			require.True(t, memory)
+			require.Equal(t, test.dsn, dsn)
 			database := openTestDB(t, test.dsn, test.limit)
 			pool, err := database.DB()
 			require.NoError(t, err)
 			require.Equal(t, test.want, pool.Stats().MaxOpenConnections)
 		})
+	}
+}
+
+func TestSQLiteConcurrentReadTransactions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "readers.db")
+	dsn, memory, err := sqliteDSN(path + "?cache=private")
+	require.NoError(t, err)
+	require.False(t, memory)
+	require.Equal(t, path+"?_busy_timeout=5000&_journal_mode=WAL&cache=private", dsn)
+	database := openTestDB(t, path, 2)
+	require.NoError(t, database.Exec("CREATE TABLE readers (value INTEGER)").Error)
+	require.NoError(t, database.Exec("INSERT INTO readers VALUES (42)").Error)
+	pool, err := database.DB()
+	require.NoError(t, err)
+	tx, err := pool.BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
+	require.NoError(t, err)
+	defer tx.Rollback()
+	var value int
+	require.NoError(t, tx.QueryRowContext(t.Context(), "SELECT value FROM readers").Scan(&value))
+	require.Equal(t, 42, value)
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		second, err := pool.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			done <- err
+			return
+		}
+		var value int
+		err = second.QueryRowContext(ctx, "SELECT value FROM readers").Scan(&value)
+		if err == nil && value != 42 {
+			err = fmt.Errorf("second read returned %d, want 42", value)
+		}
+		done <- errors.Join(err, second.Rollback())
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("second read-only transaction was blocked by the first")
 	}
 }
 

@@ -16,6 +16,9 @@ func splitMySQLStatements(script, sqlMode string) ([]string, error) {
 	delimiter := ";"
 	start := 0
 	hasSQL := false
+	firstWord, previous := "", ""
+	createHeader := false
+	routine := false
 	for i := 0; i < len(script); {
 		remaining := script[i:]
 		if strings.HasPrefix(remaining, delimiter) {
@@ -24,15 +27,25 @@ func splitMySQLStatements(script, sqlMode string) ([]string, error) {
 			}
 			i += len(delimiter)
 			start, hasSQL = i, false
+			firstWord, previous = "", ""
+			createHeader, routine = false, false
 			continue
 		}
 		const command = "DELIMITER"
-		if !hasSQL && len(remaining) > len(command) &&
-			strings.EqualFold(remaining[:len(command)], command) && mysqlSpace(remaining[len(command)]) {
+		if len(remaining) >= len(command) && strings.EqualFold(remaining[:len(command)], command) &&
+			(len(remaining) == len(command) || mysqlSpace(remaining[len(command)])) &&
+			strings.TrimSpace(script[strings.LastIndexByte(script[:i], '\n')+1:i]) == "" {
+			if hasSQL {
+				return nil, errors.New(
+					"MySQL DELIMITER encountered before the current statement was terminated",
+				)
+			}
 			line, _, _ := strings.Cut(remaining, "\n")
 			next := strings.TrimSpace(line[len(command):])
-			if next == "" || strings.ContainsAny(next, " \t\r") {
-				return nil, errors.New("invalid MySQL DELIMITER")
+			if !validMySQLDelimiter(next) {
+				return nil, errors.New(
+					"unsupported MySQL DELIMITER: use a punctuation token on its own line",
+				)
 			}
 			delimiter = next
 			i += len(line)
@@ -63,6 +76,51 @@ func splitMySQLStatements(script, sqlMode string) ([]string, error) {
 				hasSQL = hasSQL || strings.HasPrefix(remaining, "/*!") ||
 					strings.HasPrefix(remaining, "/*M!")
 				i += end + 4
+			case delimiter == ";" && mysqlWordChar(remaining[0]):
+				end := 1
+				for end < len(remaining) && mysqlWordChar(remaining[end]) {
+					end++
+				}
+				word := strings.ToUpper(remaining[:end])
+				if firstWord == "" {
+					createHeader = word == "CREATE" || hasSQL
+				} else if createHeader && !routine && (previous == "CREATE" || previous == "REPLACE") {
+					// CREATE may have an optional OR REPLACE or DEFINER prefix.
+					switch word {
+					case "OR", "DEFINER", "PROCEDURE", "FUNCTION", "TRIGGER", "EVENT":
+					default:
+						createHeader = false
+					}
+				}
+				switch word {
+				case "PROCEDURE", "FUNCTION", "TRIGGER", "EVENT":
+					routine = routine || createHeader
+				case "BEGIN":
+					if routine || firstWord == "" && hasSQL {
+						return nil, errors.New(
+							"MySQL BEGIN ... END body requires a custom DELIMITER",
+						)
+					}
+				case "IF", "CASE", "LOOP", "WHILE", "REPEAT":
+					if routine && previous != "PROCEDURE" && previous != "FUNCTION" &&
+						previous != "TRIGGER" && previous != "EVENT" {
+						return nil, errors.New(
+							"MySQL compound routine body requires a custom DELIMITER",
+						)
+					}
+				case "NOT":
+					if firstWord == "BEGIN" {
+						return nil, errors.New(
+							"MySQL BEGIN NOT ATOMIC body requires a custom DELIMITER",
+						)
+					}
+				}
+				if firstWord == "" {
+					firstWord = word
+				}
+				previous = word
+				hasSQL = true
+				i += end
 			default:
 				hasSQL = hasSQL || !mysqlSpace(remaining[0])
 				i++
@@ -70,9 +128,30 @@ func splitMySQLStatements(script, sqlMode string) ([]string, error) {
 		}
 	}
 	if hasSQL {
+		if delimiter != ";" {
+			return nil, errors.New("unterminated MySQL statement with custom DELIMITER")
+		}
 		statements = append(statements, strings.TrimSpace(script[start:]))
 	}
 	return statements, nil
+}
+
+func validMySQLDelimiter(delimiter string) bool {
+	if delimiter == "" || delimiter == "-" || delimiter == "/" ||
+		strings.HasPrefix(delimiter, "--") || strings.HasPrefix(delimiter, "/*") {
+		return false
+	}
+	for _, char := range delimiter {
+		if char > '~' || char <= ' ' || strings.ContainsRune("\\`'\"#", char) || mysqlWordChar(byte(char)) {
+			return false
+		}
+	}
+	return true
+}
+
+func mysqlWordChar(char byte) bool {
+	return char >= 'A' && char <= 'Z' || char >= 'a' && char <= 'z' ||
+		char >= '0' && char <= '9' || char == '_'
 }
 
 func mysqlSpace(char byte) bool {

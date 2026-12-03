@@ -290,15 +290,20 @@ func TestScheduledTickRecoversSyncAndErrorHandlerPanics(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	var reported error
+	reported := make(chan error, 1)
 	manager.SetErrorHandler(func(err error) {
-		reported = err
+		reported <- err
 		panic("error handler panic")
 	})
 	job := manager.scheduler.Entries()[0].WrappedJob
 	job.Run()
-	if reported == nil || !strings.Contains(reported.Error(), "sync handler panic: sync panic") {
-		t.Fatalf("sync panic report = %v", reported)
+	select {
+	case err := <-reported:
+		if err == nil || !strings.Contains(err.Error(), "sync handler panic: sync panic") {
+			t.Fatalf("sync panic report = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("scheduled sync panic was not reported")
 	}
 	job.Run()
 	select {

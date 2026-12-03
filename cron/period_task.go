@@ -41,21 +41,22 @@ const (
 type SyncFunc func(context.Context) (map[string]*PeriodTask, error)
 
 type TaskManager struct {
-	mu           sync.RWMutex
-	updateMu     sync.Mutex
-	execMu       sync.Mutex
-	tasks        map[string]*managedTask
-	scheduler    *cron.Cron
-	pool         *ants.PoolWithFunc
-	autoSync     bool
-	syncHandlers []SyncFunc
-	errorHandler func(error)
-	active       sync.WaitGroup
-	started      bool
-	stopping     bool
-	runCtx       context.Context
-	cancel       context.CancelFunc
-	stop         *stopAttempt
+	mu               sync.RWMutex
+	updateMu         sync.Mutex
+	execMu           sync.Mutex
+	tasks            map[string]*managedTask
+	scheduler        *cron.Cron
+	pool             *ants.PoolWithFunc
+	autoSync         bool
+	syncHandlers     []SyncFunc
+	errorHandler     func(error)
+	active           sync.WaitGroup
+	started          bool
+	stopping         bool
+	runCtx           context.Context
+	cancel           context.CancelFunc
+	stop             *stopAttempt
+	reportingCleanup bool
 }
 
 type managedTask struct {
@@ -90,15 +91,19 @@ func NewTaskManager(interval time.Duration, concurrency int, autoSync bool) (*Ta
 		autoSync: autoSync,
 	}
 	pool, err := ants.NewPoolWithFunc(concurrency, func(payload any) {
-		defer manager.active.Done()
+		var err error
 		defer func() {
 			if failure := recover(); failure != nil {
-				manager.reportError(fmt.Errorf("task worker panic: %v\n%s", failure, debug.Stack()))
+				err = fmt.Errorf("task worker panic: %v\n%s", failure, debug.Stack())
 			}
+			manager.active.Done()
+			// A callback may stop the manager while a scheduler job is
+			// waiting for this worker's slot.
+			manager.reportAsync(err)
 		}()
 		task := payload.(*managedTask)
-		if err := manager.execTask(task); err != nil {
-			manager.reportError(fmt.Errorf("execute task %s: %w", task.name, err))
+		if failure := manager.execTask(task); failure != nil {
+			err = fmt.Errorf("execute task %s: %w", task.name, failure)
 		}
 	})
 	if err != nil {
@@ -106,13 +111,13 @@ func NewTaskManager(interval time.Duration, concurrency int, autoSync bool) (*Ta
 	}
 	manager.pool = pool
 	manager.scheduler.Schedule(cron.Every(interval), cron.FuncJob(func() {
-		manager.Exec(manager.runCtx)
+		manager.reportAsync(manager.execute(manager.runCtx))
 	}))
 	return manager, nil
 }
 
-// SetErrorHandler installs a synchronous handler for scheduler errors. Reports
-// may come from concurrent workers. A nil handler restores logging.
+// SetErrorHandler installs a handler for manager errors. Reports may run
+// concurrently and may call Stop. A nil handler restores logging.
 func (m *TaskManager) SetErrorHandler(fn func(error)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -138,6 +143,12 @@ func (m *TaskManager) reportError(err error) {
 		return
 	}
 	logger.FromContext(ctx).Errorf(ctx, "task manager: %v", err)
+}
+
+func (m *TaskManager) reportAsync(err error) {
+	if err != nil {
+		go m.reportError(err)
+	}
 }
 
 func (m *TaskManager) RegisterSyncHandler(handler SyncFunc) error {
@@ -399,9 +410,22 @@ func (m *TaskManager) Stop(ctx context.Context) error {
 
 func (m *TaskManager) finishStop(ctx context.Context, attempt *stopAttempt) {
 	err := m.closeTasks(ctx)
-	m.reportError(err)
+	m.mu.Lock()
+	// Publish the result before invoking a handler that can retry Stop.
+	// That retry returns any error directly to the handler.
+	notify := err != nil && !m.reportingCleanup
+	if notify {
+		m.reportingCleanup = true
+	}
 	attempt.err = err
 	close(attempt.done)
+	m.mu.Unlock()
+	if notify {
+		m.reportError(err)
+		m.mu.Lock()
+		m.reportingCleanup = false
+		m.mu.Unlock()
+	}
 }
 
 func (m *TaskManager) closeTasks(ctx context.Context) error {
@@ -427,22 +451,22 @@ func (m *TaskManager) closeTasks(ctx context.Context) error {
 }
 
 func (m *TaskManager) Exec(ctx context.Context) error {
+	err := m.execute(ctx)
+	m.reportError(err)
+	return err
+}
+
+func (m *TaskManager) execute(ctx context.Context) error {
 	m.mu.Lock()
 	if m.stopping || !m.started {
 		m.mu.Unlock()
-		err := errors.New("task manager is not running")
-		m.reportError(err)
-		return err
+		return errors.New("task manager is not running")
 	}
 	m.active.Add(1)
 	m.mu.Unlock()
 
-	err := func() error {
-		defer m.active.Done()
-		return m.exec(ctx)
-	}()
-	m.reportError(err)
-	return err
+	defer m.active.Done()
+	return m.exec(ctx)
 }
 
 func (m *TaskManager) exec(ctx context.Context) error {

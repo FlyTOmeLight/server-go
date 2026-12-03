@@ -48,9 +48,6 @@ func sqliteDSN(dsn string) (string, bool, error) {
 		if !params.Has("_journal_mode") && !params.Has("_journal") {
 			params.Set("_journal_mode", "WAL")
 		}
-		if !params.Has("_txlock") {
-			params.Set("_txlock", "immediate")
-		}
 	}
 	if !params.Has("_busy_timeout") && !params.Has("_timeout") {
 		params.Set("_busy_timeout", "5000")

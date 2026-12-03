@@ -2,6 +2,8 @@ package clickhouse
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"net"
 	"net/url"
@@ -9,6 +11,9 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
+	gormclickhouse "gorm.io/driver/clickhouse"
 
 	"github.com/FlyTOmeLight/server-go/db"
 )
@@ -109,6 +114,9 @@ func TestClickHouseUsesConnectionAfterStartupCancel(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = pool.Close() })
 	cancel()
+	var version string
+	require.NoError(t, pool.QueryRowContext(t.Context(), "SELECT version()").Scan(&version))
+	require.Equal(t, version, database.Dialector.(*gormclickhouse.Dialector).Version)
 	var threads uint64
 	if err := pool.QueryRowContext(t.Context(), "SELECT getSetting('max_threads')").Scan(&threads); err != nil {
 		t.Fatal(err)
@@ -117,3 +125,71 @@ func TestClickHouseUsesConnectionAfterStartupCancel(t *testing.T) {
 		t.Fatalf("max_threads = %d; want 2", threads)
 	}
 }
+
+func TestClickHouseVersionCapabilities(t *testing.T) {
+	for _, tc := range []struct {
+		version               string
+		noRename, noPrecision bool
+	}{
+		{version: "20.3.9.76", noRename: true, noPrecision: true},
+		{version: "20.4.1.1", noPrecision: true},
+		{version: "21.10.6.2", noPrecision: true},
+		{version: "21.11.1.1"},
+		{version: "25.12.1.649"},
+	} {
+		t.Run(tc.version, func(t *testing.T) {
+			config := clickhouseVersionConfig(tc.version)
+			require.True(t, config.SkipInitializeWithVersion)
+			require.Equal(t, tc.noRename, config.DontSupportRenameColumn)
+			require.Equal(t, tc.noPrecision, config.DontSupportColumnPrecision)
+		})
+	}
+}
+
+func TestClickHouseStartupVersionQueryCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started := make(chan string, 1)
+	pool := sql.OpenDB(versionConnector{started: started})
+	t.Cleanup(func() { _ = pool.Close() })
+	done := make(chan error, 1)
+	go func() {
+		_, err := openClickHouse(ctx, pool, "")
+		done <- err
+	}()
+	select {
+	case query := <-started:
+		require.Equal(t, "SELECT version()", query)
+	case <-time.After(time.Second):
+		t.Fatal("ClickHouse did not query the version")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("ClickHouse version query did not stop on cancellation")
+	}
+}
+
+type versionConnector struct {
+	driver.Connector
+	started chan<- string
+}
+
+func (c versionConnector) Connect(context.Context) (driver.Conn, error) {
+	return versionConn{started: c.started}, nil
+}
+
+type versionConn struct {
+	driver.Conn
+	started chan<- string
+}
+
+func (c versionConn) QueryContext(ctx context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.started <- query
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (versionConn) Close() error { return nil }
