@@ -10,7 +10,6 @@ import (
 	"github.com/FlyTOmeLight/server-go/constants"
 	serrors "github.com/FlyTOmeLight/server-go/errors"
 	core "github.com/FlyTOmeLight/server-go/pkg"
-	"github.com/gin-gonic/gin"
 )
 
 func TestInvalidRequestsCompleteWithoutErrorMiddleware(t *testing.T) {
@@ -26,7 +25,7 @@ func TestInvalidRequestsCompleteWithoutErrorMiddleware(t *testing.T) {
 		{path: "/v1/DeleteModule", handler: controller.deleteModule},
 	} {
 		t.Run(test.path, func(t *testing.T) {
-			router := gin.New()
+			router := core.NewEngine()
 			continued := false
 			router.POST(test.path, test.handler, func(*core.Context) { continued = true })
 			request := httptest.NewRequest(

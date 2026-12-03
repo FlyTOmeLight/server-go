@@ -233,6 +233,15 @@ func TestAllMultipartDoesNotHideMappingErrors(t *testing.T) {
 }
 
 func TestAllMultipartEnforcesBodyLimit(t *testing.T) {
+	testMultipartBodyLimit(t, (*HTTPBinder).All)
+}
+
+func TestMultiFormEnforcesBodyLimit(t *testing.T) {
+	testMultipartBodyLimit(t, (*HTTPBinder).MultiForm)
+}
+
+func testMultipartBodyLimit(t *testing.T, bind func(*HTTPBinder) *HTTPBinder) {
+	t.Helper()
 	for _, test := range []struct {
 		name     string
 		size     int
@@ -245,6 +254,7 @@ func TestAllMultipartEnforcesBodyLimit(t *testing.T) {
 		{name: "unknown length", size: MaxMultipartBytes, chunked: true, wantCode: http.StatusRequestEntityTooLarge},
 		{name: "custom limit rejects", size: 2048, limit: 1024, chunked: true, wantCode: http.StatusRequestEntityTooLarge},
 		{name: "within custom limit", size: 2048, limit: 4096, chunked: true, wantCode: http.StatusNoContent},
+		{name: "custom limit above default", size: MaxMultipartBytes, limit: MaxMultipartBytes + 1024, chunked: true, wantCode: http.StatusNoContent},
 		{name: "preparsed unknown length", size: 2048, limit: 1024, chunked: true, preparse: true, wantCode: http.StatusRequestEntityTooLarge},
 		{name: "preparsed declared length", size: 2048, limit: 4096, preparse: true, wantCode: http.StatusNoContent},
 	} {
@@ -288,14 +298,14 @@ func TestAllMultipartEnforcesBodyLimit(t *testing.T) {
 				var request struct {
 					File *multipart.FileHeader `form:"file" binding:"required"`
 				}
-				if err := Bind(c, &request).All().Error(); err != nil {
+				if err := bind(Bind(c, &request)).Error(); err != nil {
 					errors.AbortWithError(c, err)
 					return
 				}
 				if request.File.Size != int64(test.size) {
 					t.Fatalf("parsed file size = %d, want %d", request.File.Size, test.size)
 				}
-				if err := Bind(c, &request).All().Error(); err != nil {
+				if err := bind(Bind(c, &request)).Error(); err != nil {
 					t.Fatalf("repeat bind rejected the verified multipart body: %v", err)
 				}
 				c.Status(http.StatusNoContent)

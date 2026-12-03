@@ -3,7 +3,7 @@
 本文档面向接入 `github.com/FlyTOmeLight/server-go` 的业务服务，串联**工程创建、生产配置、生命周期装配、中间件顺序、全栈能力复用及 Kubernetes 上线规范**，避免各项目重复造轮子。
 
 - 框架能力总览与版本记录见 [README](../README.md)
-- 下文示例对应 `v0.19.0`。从旧版本升级步骤见 [v0.19.0 迁移指南](migration-v0.19.md)
+- 下文示例对应 `v0.19.1`。从 v0.19.0 之前的版本升级时，见 [v0.19.0 迁移指南](migration-v0.19.md)
 - 目录职责、分层规范、SDK 与 Swagger 约定见 [Go 项目组织约定](go-project-layout.md)
 - 配置占位符与加解密细则见 [conf 占位符文档](../conf/README.md)
 - 数据库事务与死锁重试语义见 [db 事务文档](../db/README.md)
@@ -370,6 +370,8 @@ orders.POST("",
 
 ### 6.1 Controller 绑定、默认值与错误返回
 
+Controller 可用 `core.H` 构造 JSON 对象。测试中用 `core.NewEngine()` 创建引擎并注册路由，或用 `core.CreateTestContext(w)` 获取绑定了 `http.ResponseWriter` 的上下文和新引擎，均可直接使用框架的 `pkg` 包。
+
 ```go
 func (c *Controller) Create(ctx *core.Context) {
 	var req orderv1.CreateOrderRequest
@@ -391,6 +393,7 @@ func (c *Controller) Create(ctx *core.Context) {
 ```
 
 - **可用绑定器**：`binder.Bind(ctx, &req)` 支持 `.All()`（合并 body + query + uri，优先级 URI > query > body）、`.JSON()`（严格单 JSON 文档、拒绝未知字段、1 MiB 限制）、`.Query()`、`.Uri()`、`.Form()`、`.MultiForm()`、`.Header()`；另有快捷函数 `binder.BindJSON(ctx, &dst)` 与 `binder.QueryLimit(ctx, defaultLimit, maxLimit)`。
+- **multipart 上传**。`.All()` 和 `.MultiForm()` 默认限制整个请求体为 32 MiB，超限返回 HTTP 413。需要调整时，在绑定前设置 `ctx.Request = binder.WithMultipartBodyLimit(ctx.Request, limitBytes)`。`.MultiForm()` 绑定成功后会执行 `binding` 标签及结构体校验。
 - **内置 validator 规则**（由 `HTTPHost` 自动调用 `binder.RegisterValidator()`）：`name`、`localname`、`orderby`（严格列名 + `:asc/:desc` 校验）、`id`（支持前缀参数如 `binding:"id=ord"`）、`alphanumeric`、`lowercase_alphanumeric`、`category`、`categories`、`tags`。
 - **错误规范**：框架 `Error` 会对 500 与未知错误在非 Debug 模式自动脱敏为 `ErrorInternalError`，注入 `RequestID` 与 `<AppCode><HTTPStatus>` 组合状态码，且通过 `ErrorHandler` 兼容 `AltoHandlerAPIError`。
 

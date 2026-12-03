@@ -33,7 +33,7 @@ curl http://127.0.0.1:8080/hello
 
 ```sh
 go mod init github.com/your-org/your-service
-go get github.com/FlyTOmeLight/server-go@v0.19.0
+go get github.com/FlyTOmeLight/server-go@v0.19.1
 go mod tidy
 go run ./cmd/server
 ```
@@ -55,7 +55,7 @@ go mod tidy
 go build ./cmd/server ./cmd/cli
 ```
 
-生成器使用 HelloWorld 模板，并引用发布版框架 v0.19.0。按项目需求调整配置，API 文档可通过示例 Makefile 的 `doc` 目标重新生成。
+生成器使用 HelloWorld 模板，并引用发布版框架 v0.19.1。按项目需求调整配置，API 文档可通过示例 Makefile 的 `doc` 目标重新生成。
 
 ## 可运行示例
 
@@ -74,7 +74,7 @@ go build ./cmd/server ./cmd/cli
 
 ## 包总览
 
-以下能力对应当前版本（`v0.19.0`）。从旧版本升级前，参照 [v0.19.0 迁移指南](docs/migration-v0.19.md) 核对接口和配置变化。
+以下能力对应当前版本（`v0.19.1`）。从 v0.19.0 之前的版本升级时，参照 [v0.19.0 迁移指南](docs/migration-v0.19.md) 核对接口和配置变化。
 
 | 包 | 职责与核心能力 |
 | --- | --- |
@@ -97,7 +97,7 @@ go build ./cmd/server ./cmd/cli
 | `db` / `db/migrate` / `db/mongodb` | 六种 SQL 驱动与池校验、参数脱敏 GORM 日志、`db.Transaction`、`UTCTime`/`Time`；`db/migrate` 版本化迁移；解耦的 `db/mongodb` 客户端、`Time` 与 `NewError` |
 | `redis` / `pubsub` / `cron` | `NewRedis`/`NewRedisLazy` 与 `redis.Module`；Dapr 订阅 `Registry` 与可复用连接的 `Publisher`；`TaskManager`/`PeriodTask` 调度器 |
 | `sdk` / `internalsdk` / `cli` | 基于 Resty v3 的 HTTP 客户端（`Request-ID` 与追踪传播、幂等重试、`Complete`、`DecodeError`、`PagingRequest`）、内部身份转发及 Cobra `CommandLine` |
-| `pkg/*` / `naming` / `constants` | `core.*` Gin 类型别名、`NewID`/`NewUUID`、`ParseFile`、`StructDecode`、`pkg/binder`、`pkg/cache`、`pkg/election`、`pkg/modbus`、`pkg/datatypes`、`pkg/compare`、`pkg/values`、`naming`、`constants` |
+| `pkg/*` / `naming` / `constants` | `core.*` Gin 类型别名（含 `core.H`）、`core.NewEngine`、`core.CreateTestContext`、`NewID`/`NewUUID`、`ParseFile`、`StructDecode`、`pkg/binder`、`pkg/cache`、`pkg/election`、`pkg/modbus`、`pkg/datatypes`、`pkg/compare`、`pkg/values`、`naming`、`constants` |
 
 ## 应用启动与配置
 
@@ -133,7 +133,7 @@ func Build(ctx context.Context, runtime *app.Runtime, cfg *Config) error {
 - **端口隔离与传输安全**：默认超时为 `ReadTimeout` 20s、`ReadHeaderTimeout` 5s、`WriteTimeout` 10s、`IdleTimeout` 10s、`MaxHeaderBytes` 100000。设置 `HTTPServer.AdminListen` 后，`pprof`、`metrics` 与 `Swagger` 自动迁移到独立的明文 HTTP 管理端口，不再暴露于业务主端口（可通过 `HTTPHost.AdminAddress()` 获取实际地址）；主端口支持 `HTTPServer.TLS`（TLS 1.2+ 及可选 `ClientCAFile` mTLS 客户端证书校验）、`TrustedProxies` 及基于标准库 HTTP/2 的 `UseH2C`（prior knowledge 模式）。
 - **请求绑定、默认值与错误契约**：静态默认值在绑定前调用 `defaults.Set(&req)`（保留局部更新的显式零值），参数绑定使用 `binder.Bind(c, &req).All()` 或 `.JSON()`（严格单 JSON 文档、拒绝未知字段、1 MiB 限制），错误使用 `errors.Abort` / `errors.AbortWithError` 输出平铺 JSON 响应。Controller 与业务 `core` Service 传递 `*core.Context`，数据库、SDK 与后台操作必须使用 `c.Request.Context()`。
 - **防护、幂等与代理扩展**：
-  - 防护使用 `CORS`、`SecurityHeaders`、`RateLimit`（表满时淘汰最近最少使用的 key）、`MaxInFlight`、`RequestTimeout` 和 `MaxBodyBytes`。multipart 上传默认限制为 32 MiB，`HTTPHost` 会清理解析产生的临时文件。
+  - 防护使用 `CORS`、`SecurityHeaders`、`RateLimit`（表满时淘汰最近最少使用的 key）、`MaxInFlight`、`RequestTimeout` 和 `MaxBodyBytes`。`All()` 和 `MultiForm()` 的 multipart 请求体上限均默认为 32 MiB，超限返回 HTTP 413，可用 `binder.WithMultipartBodyLimit` 按请求调整。`HTTPHost` 会清理解析产生的临时文件。
   - 幂等包装放在路由鉴权与授权之后，仅对带 `Idempotency-Key` 或 `clientToken` 的已认证 JSON POST 生效。本地用有界 `idempotence.Controller`，多副本用 `redisstore.New`。成功响应超限时保留防重终态，重复请求返回 409。
   - 扩展能力：`stream.NewSSE` 分段写超时控制、`proxy.NewReverseProxy`、以及 `console.RegisterConsoleAPI` / `middleware.Asset` / `middleware.Debug` / `middleware.LicenseAuth`。
 
@@ -202,6 +202,11 @@ make check-fast  # 版本一致性、全模块 tidy -diff/测试/格式/vet、�
 
 - **依赖基线**：Go `1.27.0`；Kubernetes 组件固定使用 `v0.37.1` 与配套 `kube-openapi`（`v0.0.0-20260721132016-d427ff9ee9ad`），避免 schema v6 类型不一致。
 - **发布规则**：影响调用方的修复或功能合入 `main` 后打版本标签（兼容修复升 patch，新增能力或 `v0.x` 不兼容调整升 minor 并附迁移说明）；不重写既有标签，每次发版前必须同步检查并更新 [README.md](README.md) 与 [docs/integration-guide.md](docs/integration-guide.md)（能力清单、接入示例、配置边界与发布说明），同时更新示例依赖与 `scripts/gen_code.py`（版本号一致由 `scripts/check.py` 自动校验）。
+
+## v0.19.1
+
+- 使用 `core.H` 构造响应数据、`core.NewEngine()` 创建引擎、`core.CreateTestContext(w)` 创建测试上下文。示例和生成项目均可移除对 Gin 的直接导入。
+- 独立调用 `HTTPBinder.MultiForm()` 时，multipart 请求体也受默认 32 MiB 上限约束。`WithMultipartBodyLimit` 可覆盖上限，成功绑定后仍执行结构体校验。
 
 ## v0.19.0
 

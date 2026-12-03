@@ -14,8 +14,8 @@ import (
 	hello "github.com/FlyTOmeLight/server-go/examples/example-hello-world/service"
 	service1 "github.com/FlyTOmeLight/server-go/examples/example-service1/service"
 	"github.com/FlyTOmeLight/server-go/host"
+	core "github.com/FlyTOmeLight/server-go/pkg"
 	"github.com/FlyTOmeLight/server-go/pkg/binder"
-	"github.com/gin-gonic/gin"
 )
 
 func TestPublicServicesShareDatabaseAndRouter(t *testing.T) {
@@ -37,7 +37,7 @@ func TestPublicServicesShareDatabaseAndRouter(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer svcHello.Stop(ctx)
-	engine := gin.New()
+	engine := core.NewEngine()
 	binder.RegisterValidator()
 	engine.Use(serrors.ErrorHandler(&conf.Config{}), auth.FakeAuth())
 	for _, svc := range []host.Service{svc1, svcHello} {

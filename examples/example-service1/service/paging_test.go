@@ -12,9 +12,9 @@ import (
 	"github.com/FlyTOmeLight/server-go/conf"
 	"github.com/FlyTOmeLight/server-go/db"
 	serrors "github.com/FlyTOmeLight/server-go/errors"
+	core "github.com/FlyTOmeLight/server-go/pkg"
 	"github.com/FlyTOmeLight/server-go/pkg/binder"
 	"github.com/FlyTOmeLight/server-go/sdk"
-	"github.com/gin-gonic/gin"
 
 	api "github.com/FlyTOmeLight/server-go/examples/example-service1/sdk/go/trainv1"
 )
@@ -38,7 +38,7 @@ func TestDatasetSDKPagination(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer svc.Stop(ctx)
-	engine := gin.New()
+	engine := core.NewEngine()
 	binder.RegisterValidator()
 	engine.Use(serrors.ErrorHandler(&conf.Config{}), auth.FakeAuth())
 	if err := svc.RegisterRoutes(engine.Group("")); err != nil {

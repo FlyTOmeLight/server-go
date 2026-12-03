@@ -10,14 +10,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gin-gonic/gin"
-
 	"github.com/FlyTOmeLight/server-go/conf"
 	serrors "github.com/FlyTOmeLight/server-go/errors"
 	clientapi "github.com/FlyTOmeLight/server-go/examples/streaming-service/sdk/go/greetingv1"
 	"github.com/FlyTOmeLight/server-go/host"
 	"github.com/FlyTOmeLight/server-go/httpintegration"
 	"github.com/FlyTOmeLight/server-go/logger"
+	core "github.com/FlyTOmeLight/server-go/pkg"
 )
 
 func TestStreamFlushDeadlineAndClose(t *testing.T) {
@@ -121,7 +120,7 @@ func TestStreamFlushDeadlineAndClose(t *testing.T) {
 func TestStreamCompletionAndErrors(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(map[bool]string{false: "complete", true: "error"}[fail], func(t *testing.T) {
-			router := gin.New()
+			router := core.NewEngine()
 			router.Use(serrors.ErrorHandler(&conf.Config{}))
 			svc := New(func(ctx context.Context, name string, emit func(string) error) error {
 				if err := emit("first"); err != nil {

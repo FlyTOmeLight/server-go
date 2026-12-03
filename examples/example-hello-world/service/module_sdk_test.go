@@ -11,9 +11,9 @@ import (
 	"github.com/FlyTOmeLight/server-go/conf"
 	"github.com/FlyTOmeLight/server-go/db"
 	serrors "github.com/FlyTOmeLight/server-go/errors"
+	core "github.com/FlyTOmeLight/server-go/pkg"
 	"github.com/FlyTOmeLight/server-go/pkg/binder"
 	"github.com/FlyTOmeLight/server-go/sdk"
-	"github.com/gin-gonic/gin"
 
 	api "github.com/FlyTOmeLight/server-go/examples/example-hello-world/sdk/go/helloworldv1"
 )
@@ -32,7 +32,7 @@ func TestModuleSDKRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer svc.Stop(ctx)
-	router := gin.New()
+	router := core.NewEngine()
 	binder.RegisterValidator()
 	router.Use(serrors.ErrorHandler(&conf.Config{}), auth.FakeAuth())
 	if err := svc.RegisterRoutes(router.Group("")); err != nil {

@@ -7,8 +7,8 @@ import (
 
 	"github.com/FlyTOmeLight/server-go/constants"
 	"github.com/FlyTOmeLight/server-go/internalsdk"
+	core "github.com/FlyTOmeLight/server-go/pkg"
 	"github.com/FlyTOmeLight/server-go/sdk"
-	"github.com/gin-gonic/gin"
 )
 
 func TestInternalClientConstructor(t *testing.T) {
@@ -24,7 +24,7 @@ func TestInternalClientConstructor(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		inbound, _ := gin.CreateTestContext(httptest.NewRecorder())
+		inbound, _ := core.CreateTestContext(httptest.NewRecorder())
 		inbound.Request = httptest.NewRequest(http.MethodGet, "/", nil).WithContext(t.Context())
 		response, err := Wrap(client, inbound).Get("/check")
 		completion := sdk.Complete(response, err)
@@ -70,7 +70,7 @@ func TestInternalClientConfigPreservesAuthenticationAndImpersonation(t *testing.
 	if config.Endpoint != server.URL+"/" {
 		t.Fatalf("caller config changed: %s", config.Endpoint)
 	}
-	inbound, _ := gin.CreateTestContext(httptest.NewRecorder())
+	inbound, _ := core.CreateTestContext(httptest.NewRecorder())
 	inbound.Request = httptest.NewRequest(http.MethodGet, "/", nil).WithContext(t.Context())
 	inbound.Set(constants.KeyTenantID, "tenant")
 	inbound.Set(constants.KeyUserID, "user")
