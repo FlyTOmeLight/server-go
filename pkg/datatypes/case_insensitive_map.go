@@ -1,42 +1,39 @@
 package datatypes
 
-import (
-	"net/http"
-	"strings"
-)
+import "strings"
 
 // CaseInsensitiveMap is a map with string keys and generic type values.
 // T is the generic type for the map's values.
 type CaseInsensitiveMap[T any] map[string]T
 
 // Lookup searches the map for the given key in a case-insensitive manner.
-// It returns the value associated with the key and a boolean indicating
-// whether the key was found.
+// If several spellings exist, Lookup prefers the exact key, then the lowercase
+// key, then the lexicographically first matching key.
 func (m CaseInsensitiveMap[T]) Lookup(key string) (T, bool) {
-	var zero T // zero value for the generic type T
-	if len(m) == 0 {
-		return zero, false
+	if value, found := m[key]; found {
+		return value, true
 	}
-	for _, k := range []string{
-		key,
-		strings.ToLower(key),
-		http.CanonicalHeaderKey(key),
-	} {
-		if v, ok := m[k]; ok {
-			return v, true
+	lower := strings.ToLower(key)
+	if value, found := m[lower]; found {
+		return value, true
+	}
+	var match string
+	var value T
+	var found bool
+	for stored, entry := range m {
+		if strings.ToLower(stored) == lower && (!found || stored < match) {
+			match, value, found = stored, entry, true
 		}
 	}
-	return zero, false
+	return value, found
 }
 
-// Delete removes the entry associated with the key from the map, if present.
-// It checks for original, lowercased and the canonical versions of the key.
+// Delete removes all entries matching the given key case-insensitively.
 func (m CaseInsensitiveMap[T]) Delete(key string) {
-	for _, k := range []string{
-		key,
-		strings.ToLower(key),
-		http.CanonicalHeaderKey(key),
-	} {
-		delete(m, k)
+	lower := strings.ToLower(key)
+	for stored := range m {
+		if strings.ToLower(stored) == lower {
+			delete(m, stored)
+		}
 	}
 }

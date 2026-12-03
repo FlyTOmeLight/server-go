@@ -9,9 +9,26 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/tbrandon/mbserver"
 )
+
+const (
+	mbapHeaderSize   = 6 // Header prefix before the Unit Identifier.
+	minMBAPLength    = 2 // Unit Identifier and function code.
+	maxMBAPLength    = 254
+	defaultMaxConns  = 128
+	defaultIOTimeout = 30 * time.Second
+)
+
+// ServiceOptions limits resource use for each Modbus TCP service. Nonpositive
+// values use the defaults of 128 connections and 30 seconds per frame read or write.
+type ServiceOptions struct {
+	MaxConnections int
+	ReadTimeout    time.Duration
+	WriteTimeout   time.Duration
+}
 
 // DefaultModbusService owns its TCP listener and every accepted connection.
 // It supports holding-register reads (function 3); other functions are rejected.
@@ -19,8 +36,8 @@ type DefaultModbusService struct {
 	api         API
 	address     string
 	port        int
+	options     ServiceOptions
 	mu          sync.Mutex
-	processMu   sync.Mutex
 	listener    net.Listener
 	connections map[net.Conn]struct{}
 	workers     sync.WaitGroup
@@ -32,7 +49,26 @@ type DefaultModbusService struct {
 }
 
 func NewDefaultModbusService(address string, port int, api API) *DefaultModbusService {
-	return &DefaultModbusService{api: api, address: address, port: port, connections: make(map[net.Conn]struct{})}
+	return NewDefaultModbusServiceWithOptions(address, port, api, ServiceOptions{})
+}
+
+// NewDefaultModbusServiceWithOptions configures connection limits and deadlines.
+func NewDefaultModbusServiceWithOptions(
+	address string, port int, api API, options ServiceOptions,
+) *DefaultModbusService {
+	if options.MaxConnections <= 0 {
+		options.MaxConnections = defaultMaxConns
+	}
+	if options.ReadTimeout <= 0 {
+		options.ReadTimeout = defaultIOTimeout
+	}
+	if options.WriteTimeout <= 0 {
+		options.WriteTimeout = defaultIOTimeout
+	}
+	return &DefaultModbusService{
+		api: api, address: address, port: port, options: options,
+		connections: make(map[net.Conn]struct{}),
+	}
 }
 
 func (svc *DefaultModbusService) ListenAddress() string {
@@ -141,6 +177,11 @@ func (svc *DefaultModbusService) accept(ctx context.Context, listener net.Listen
 			_ = connection.Close()
 			return
 		}
+		if len(svc.connections) >= svc.options.MaxConnections {
+			svc.mu.Unlock()
+			_ = connection.Close()
+			continue
+		}
 		svc.connections[connection] = struct{}{}
 		svc.workers.Add(1)
 		svc.mu.Unlock()
@@ -151,33 +192,42 @@ func (svc *DefaultModbusService) accept(ctx context.Context, listener net.Listen
 func (svc *DefaultModbusService) serveConnection(ctx context.Context, connection net.Conn) {
 	defer svc.workers.Done()
 	defer func() {
-		_ = connection.Close()
 		svc.mu.Lock()
+		defer svc.mu.Unlock()
+		_ = connection.Close()
 		delete(svc.connections, connection)
-		svc.mu.Unlock()
 	}()
+	var header [mbapHeaderSize]byte
+	var body [maxMBAPLength]byte
 	for {
-		// A TCP read can contain part of a frame or several frames. Read exactly
-		// the MBAP header and declared body before using mbserver's parser.
-		header := make([]byte, 6)
-		if _, err := io.ReadFull(connection, header); err != nil {
+		// The single deadline covers both parts of a frame, including partial reads.
+		if err := connection.SetReadDeadline(time.Now().Add(svc.options.ReadTimeout)); err != nil {
 			return
 		}
-		body := make([]byte, int(binary.BigEndian.Uint16(header[4:6])))
-		if _, err := io.ReadFull(connection, body); err != nil {
+		if _, err := io.ReadFull(connection, header[:]); err != nil {
 			return
 		}
-		frame, err := mbserver.NewTCPFrame(append(header, body...))
-		if err != nil {
+		length := int(binary.BigEndian.Uint16(header[4:6]))
+		if length < minMBAPLength || length > maxMBAPLength || binary.BigEndian.Uint16(header[2:4]) != 0 {
 			return
 		}
-		svc.processMu.Lock()
+		if _, err := io.ReadFull(connection, body[:length]); err != nil {
+			return
+		}
+		frame := &mbserver.TCPFrame{
+			TransactionIdentifier: binary.BigEndian.Uint16(header[:2]),
+			Device:                body[0],
+			Function:              body[1],
+			Data:                  body[2:length],
+		}
 		data, exception := svc.readFrame(ctx, frame)
-		svc.processMu.Unlock()
 		if exception != mbserver.Success {
 			frame.SetException(&exception)
 		} else {
 			frame.SetData(data)
+		}
+		if err := connection.SetWriteDeadline(time.Now().Add(svc.options.WriteTimeout)); err != nil {
+			return
 		}
 		if _, err := connection.Write(frame.Bytes()); err != nil {
 			return
@@ -208,6 +258,9 @@ func (svc *DefaultModbusService) readFrame(ctx context.Context, frame *mbserver.
 		value, size, exception := svc.readDBData(ctx, frame.Device, register+offset/2)
 		if exception != mbserver.Success {
 			return nil, exception
+		}
+		if size > len(data)-offset {
+			return nil, mbserver.IllegalDataAddress
 		}
 		copy(data[offset:], value[:size])
 		offset += size

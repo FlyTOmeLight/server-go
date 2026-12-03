@@ -3,6 +3,8 @@ package redis
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -21,6 +23,36 @@ func TestModuleRejectsMissingConfigAndCancelledPing(t *testing.T) {
 	}
 	if err := module.Close(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestModuleConcurrentLifecycle(t *testing.T) {
+	module := &Module{Lazy: true, Config: &Config{Addrs: []string{"127.0.0.1:1"}}}
+	var workers sync.WaitGroup
+	var initializations atomic.Int32
+	for range 20 {
+		workers.Go(func() {
+			if module.Initialize(t.Context()) == nil {
+				initializations.Add(1)
+			}
+		})
+	}
+	workers.Wait()
+	if count := initializations.Load(); count != 1 {
+		t.Fatalf("got %d successful initializations, want 1", count)
+	}
+
+	for range 20 {
+		workers.Go(func() { _ = module.Initialize(t.Context()) })
+		workers.Go(func() {
+			if err := module.Close(t.Context()); err != nil {
+				t.Errorf("concurrent Close: %v", err)
+			}
+		})
+	}
+	workers.Wait()
+	if err := module.Close(t.Context()); err != nil || module.Redis != nil {
+		t.Fatalf("final Close: client=%v error=%v", module.Redis, err)
 	}
 }
 

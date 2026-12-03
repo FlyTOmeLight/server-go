@@ -19,11 +19,10 @@ type XReadArgs = redis.XReadArgs
 const Nil = redis.Nil
 
 func NewRedis(ctx context.Context, config *Config) (Redis, error) {
-	if config == nil {
-		return nil, errors.New("config is nil")
+	client, err := NewRedisLazy(config)
+	if err != nil {
+		return nil, err
 	}
-
-	client := redis.NewUniversalClient(config)
 	if err := client.Ping(ctx).Err(); err != nil {
 		return nil, errors.Join(err, client.Close())
 	}
@@ -35,8 +34,9 @@ func NewRedis(ctx context.Context, config *Config) (Redis, error) {
 // while Redis is unreachable and recover once it is back. Use NewRedis to fail
 // fast when the server must be reachable at startup.
 func NewRedisLazy(config *Config) (Redis, error) {
-	if config == nil {
-		return nil, errors.New("config is nil")
+	opts, err := clientOptions(config)
+	if err != nil {
+		return nil, err
 	}
-	return redis.NewUniversalClient(config), nil
+	return redis.NewUniversalClient(opts), nil
 }
