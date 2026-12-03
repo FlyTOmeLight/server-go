@@ -67,8 +67,7 @@ def _replace_filenames(dir_path: str, dir_replacer: dict[str, str], file_replace
                     os.rename(file_path, new_path)
                     file_path = new_path
 
-                if file_path not in file_paths:
-                    file_paths.append(file_path)
+            file_paths.append(file_path)
 
     return file_paths
 
@@ -141,6 +140,7 @@ class MultiModuleGenerator:
             source_name.lower(): name.lower(),
             _camel_to_snake(source_name): _camel_to_snake(name),
             _camel_to_snake(source_name, "-"): _camel_to_snake(name, "-"),
+            source_name: name,
         }
         file_paths = _replace_filenames(file_path, replacer, replacer)
 

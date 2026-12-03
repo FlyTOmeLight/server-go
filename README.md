@@ -74,6 +74,8 @@ go build ./cmd/server ./cmd/cli
 
 ## 包总览
 
+以下能力对应当前分支。使用已发布版本升级前，参照 [v0.19.0 (Unreleased) 迁移指南](docs/migration-v0.19.md) 核对接口和配置变化。
+
 | 包 | 职责与核心能力 |
 | --- | --- |
 | 根包 (`server`) | `Module` 接口、`NewBootstrap`（失败回滚、逆序关闭）、HTTP/Dapr 响应助手（`OK`、`Abort`） |
@@ -83,19 +85,19 @@ go build ./cmd/server ./cmd/cli
 | `httpintegration` / `httpintegration/all` | `Install`、`InstallWithAuth`、`InstallDiagnostics`（装配调试日志、内置 stdlib `pprof`、`/feature`、静态资源、Console 代理与鉴权）；开启 `MetricsEnable`/`SwaggerEnable` 时需按需导入 `metrics`、`swagger` 或 `httpintegration/all` |
 | `auth` | `Identity`（同步至 `context.Context`）、`Use`、`FakeAuth`、`BearerTokens`、`TrustedIdentityHeaders`、`InternalPropagatedIdentity`、`Impersonate` |
 | `middleware` | 请求 ID、请求日志、Recovery、健康检查、`Tracing`、`CORS`、`SecurityHeaders`、`RateLimit`/`MaxInFlight`、`RequestTimeout`、`MaxBodyBytes`、`Idempotent`、`HTTPAuthorization`、`LicenseAuth`、`Asset`、`Debug`、`Feature` |
-| `idempotence` | `Store` 接口、本地有界 `Controller`（`New`/`NewWithOptions`）与基于 Redis Lua 脚本的多副本 `RedisStore` |
+| `idempotence` / `idempotence/redisstore` | `Store` 接口、本地有界 `Controller`（`New`/`NewWithOptions`）与多副本 Redis 实现（`redisstore.New`） |
 | `errors` / `apierr` | 零依赖 `apierr` 定义 `Error` 契约与标准库 `%w` 兼容的 `Wrap`/`WithMessage`；`errors` 保留 Gin 兼容别名及 `Abort`/`AbortWithError`/`ErrorHandler` |
-| `logger` | 基于 Zap 与 Lumberjack 的分级分流日志、`WithContext`/`FromContext`（自动提取 `requestId`/`traceId`/`spanId`）及 `log/slog` 桥接（`With`/`SlogHandler`/`Slog`） |
+| `logger` | 基于 Zap 与 Lumberjack 的分级分流日志、`WithContext`/`FromContext`、`log/slog` 桥接及返回同步和关闭错误的 `Close() error` |
 | `metrics` | 默认 Prometheus 端点 `Metrics()`，以及独立注册表 `NewRegistry`、`HandlerFor` 与低基数 HTTP 路由指标 `NewHTTPMetrics` |
 | `stream` | `NewSSE`：管理 SSE 响应头、`Send`/`SendWithID`/`Heartbeat` 逐事件刷新与分段写入超时控制 |
-| `console` | FE 与 OpenAPI 适配器反向代理 `RegisterConsoleAPI`（`GET`/`POST`/`PUT`/`PATCH`/`DELETE`、响应包装、gzip、SSE、WebSocket 重路由） |
+| `console` | FE 到 OpenAPI 的进程内分发 `RegisterConsoleAPI`，支持普通响应有界封装及 SSE/WebSocket 透传 |
 | `proxy` | 通用 HTTP 反向代理 `NewReverseProxy`（目标 URL 校验、`X-Forwarded-*`、连接池复用） |
 | `swagger` / `swagger/swaggo` | `Register`/`RegisterReader`（支持 `go:embed` 静态 OpenAPI JSON 注册）、`Swagger()` 与按引擎隔离的 `SwaggerWithPrefix(prefix)`；`swagger/swaggo` 提供旧版 `swaggo/swag` 兼容回退 |
 | `version` | 构建信息注入变量、`Version()` 处理器与标准库 `GetVersionByURL`/`GetVersionByURLContext` |
 | `db` / `db/migrate` / `db/mongodb` | 六种 SQL 驱动与池校验、参数脱敏 GORM 日志、`db.Transaction`、`UTCTime`/`Time`；`db/migrate` 版本化迁移；解耦的 `db/mongodb` 客户端、`Time` 与 `NewError` |
 | `redis` / `pubsub` / `cron` | `NewRedis`/`NewRedisLazy` 与 `redis.Module`；Dapr 订阅 `Registry` 与可复用连接的 `Publisher`；`TaskManager`/`PeriodTask` 调度器 |
 | `sdk` / `internalsdk` / `cli` | 基于 Resty v3 的 HTTP 客户端（`Request-ID` 与追踪传播、幂等重试、`Complete`、`DecodeError`、`PagingRequest`）、内部身份转发及 Cobra `CommandLine` |
-| `pkg/*` / `naming` / `constants` | `core.*` Gin 类型别名、`NewID`/`NewUUID`、`ParseFile`、`StructDecode`、`pkg/binder`、`pkg/cache`、`pkg/election`、`pkg/modbus`、`pkg/safety`、`pkg/datatypes`、`pkg/compare`、`pkg/utils`、`pkg/values`、`naming`、`constants` |
+| `pkg/*` / `naming` / `constants` | `core.*` Gin 类型别名、`NewID`/`NewUUID`、`ParseFile`、`StructDecode`、`pkg/binder`、`pkg/cache`、`pkg/election`、`pkg/modbus`、`pkg/datatypes`、`pkg/compare`、`pkg/values`、`naming`、`constants` |
 
 ## 应用启动与配置
 
@@ -119,7 +121,7 @@ func Build(ctx context.Context, runtime *app.Runtime, cfg *Config) error {
 }
 ```
 
-- **预算与清理语义**：`Options.InitTimeout` 默认 `15s`（共享于 `build` 与服务 `Start`），`Options.CloseTimeout` 默认 `5s`（单步清理超时）。退出时先通过 `RunWithShutdownHook` 关闭配置监听并取消 `runCtx`，再排空 HTTP 请求并逆序停止服务与模块；若服务停止超时会继续等待 worker 退出后再关闭依赖，若服务返回其他未恢复停止错误则保留模块依赖以便重试，并在最后执行 `log.Close()`。
+- **预算与清理语义**。`Options.InitTimeout` 默认 `15s`，供 `build` 与服务 `Start` 共享。`build` 返回后 Runtime 冻结。`Options.CloseTimeout` 默认 `5s`，用于排空 HTTP 和清理资源。关闭时停止配置监听，排空请求，再逆序清理服务与模块。服务未停止时保留其依赖。
 - **配置加载与占位符**：`conf.Manager` 支持 `${secret: v1:<base64>}`（AES-GCM，密钥由环境变量 `SERVER_SECRET_KEY` 指定）、`${env: NAME[:default]}` 与 `${file: /path}` 占位符，详见 [conf/README.md](conf/README.md)。
 - **动态热更新边界**：
   - **支持热更新**（原子重建并切换路由器）：`RunMode`、`Feature`、`FakeAuth`，以及 `HTTPServer` 中除监听与传输外的字段（`APIBasePath`、`PprofEnable`、`MetricsEnable`、`SwaggerEnable`、`SwaggerDocPrefix`、`Trace`、`AuthType`、`ConsoleEnable`、`ConsoleProxyNames`、`AltoHandlerAPIError`、`Assets`、`AllowAPIPathNoHandlerAPIError`）。
@@ -127,12 +129,12 @@ func Build(ctx context.Context, runtime *app.Runtime, cfg *Config) error {
 
 ## HTTP 生命周期、探针与安全中间件
 
-- **内置端点与优雅下线**：路由器默认启用请求 ID、请求日志、Recovery、统一 `ErrorHandler` 与标准 404/405，并安装 `/ping`、`/healthz`、`/livez`、`/readyz`（通过 `HTTPHost.RegisterHealthCheck` 注册自定义就绪检查，单轮 2 秒超时）及主路由 `/version`。停机时先将 `/readyz` 标为不可用，等待 `PreStopDelay` 毫秒后再排空连接（5 秒排空预算）并逆序停止业务服务。
+- **内置端点与优雅下线**。路由器默认启用请求 ID、请求日志、Recovery、统一 `ErrorHandler` 与标准 404/405，并安装 `/ping`、`/healthz`、`/livez`、`/readyz`（通过 `HTTPHost.RegisterHealthCheck` 注册自定义就绪检查）及主路由 `/version`。下线时先将 `/readyz` 标为不可用，等待 `PreStopDelay` 毫秒，再按 `CloseTimeout` 排空连接并停止服务。
 - **端口隔离与传输安全**：默认超时为 `ReadTimeout` 20s、`ReadHeaderTimeout` 5s、`WriteTimeout` 10s、`IdleTimeout` 10s、`MaxHeaderBytes` 100000。设置 `HTTPServer.AdminListen` 后，`pprof`、`metrics` 与 `Swagger` 自动迁移到独立的明文 HTTP 管理端口，不再暴露于业务主端口（可通过 `HTTPHost.AdminAddress()` 获取实际地址）；主端口支持 `HTTPServer.TLS`（TLS 1.2+ 及可选 `ClientCAFile` mTLS 客户端证书校验）、`TrustedProxies` 及基于标准库 HTTP/2 的 `UseH2C`（prior knowledge 模式）。
 - **请求绑定、默认值与错误契约**：静态默认值在绑定前调用 `defaults.Set(&req)`（保留局部更新的显式零值），参数绑定使用 `binder.Bind(c, &req).All()` 或 `.JSON()`（严格单 JSON 文档、拒绝未知字段、1 MiB 限制），错误使用 `errors.Abort` / `errors.AbortWithError` 输出平铺 JSON 响应。Controller 与业务 `core` Service 传递 `*core.Context`，数据库、SDK 与后台操作必须使用 `c.Request.Context()`。
 - **防护、幂等与代理扩展**：
-  - 防护中间件：`CORS`、`SecurityHeaders`、`RateLimit`（按 key 有界 LRU 令牌桶）、`MaxInFlight`、`RequestTimeout`、`MaxBodyBytes`。
-  - 幂等控制：作为鉴权与授权完成后的最后一个 handler 挂载（仅对 `POST` + `application/json` + 已认证请求 + `Idempotency-Key`/`clientToken` 生效）；本地使用有界 `idempotence.Controller`（默认 24h TTL / 10000 条 / 1 MiB 响应体），多副本使用 `idempotence.NewRedisStore`（Lua 原子锁与结果写回，默认 24h TTL / 1m `LockTTL` / 50ms 轮询 / 1 MiB）。
+  - 防护使用 `CORS`、`SecurityHeaders`、`RateLimit`（表满时淘汰最近最少使用的 key）、`MaxInFlight`、`RequestTimeout` 和 `MaxBodyBytes`。multipart 上传默认限制为 32 MiB，`HTTPHost` 会清理解析产生的临时文件。
+  - 幂等包装放在路由鉴权与授权之后，仅对带 `Idempotency-Key` 或 `clientToken` 的已认证 JSON POST 生效。本地用有界 `idempotence.Controller`，多副本用 `redisstore.New`。成功响应超限时保留防重终态，重复请求返回 409。
   - 扩展能力：`stream.NewSSE` 分段写超时控制、`proxy.NewReverseProxy`、以及 `console.RegisterConsoleAPI` / `middleware.Asset` / `middleware.Debug` / `middleware.LicenseAuth`。
 
 ## 鉴权与身份传播
@@ -190,8 +192,8 @@ go install ./cmd/gorgeous
 ### 运行测试与全仓检查
 
 ```sh
-make check       # 全量校验：版本一致性 + 5 模块测试/格式/vet + -race + Python 单测 + Docker PG 17/MySQL 8.4 + 8 示例及生成项目实测
-make check-fast  # 本地快速校验：版本一致性 + 全模块测试/格式/vet + -race + Python 单测（跳过 Docker 与示例启停）
+make check       # 版本一致性、5 个模块的 tidy -diff/测试/格式/vet、竞态、Python 单测、Docker PG 17/MySQL 8.4、示例与生成项目冒烟
+make check-fast  # 版本一致性、全模块 tidy -diff/测试/格式/vet、竞态和 Python 单测
 ```
 
 也可在根目录或四个独立示例目录（`examples/example-hello-world`、`example-service1`、`example-service2`、`example-combine-service`）中单独运行 `CGO_ENABLED=1 go test ./...` 与 `go vet ./...`。
@@ -200,6 +202,10 @@ make check-fast  # 本地快速校验：版本一致性 + 全模块测试/格式
 
 - **依赖基线**：Go `1.27.0`；Kubernetes 组件固定使用 `v0.37.1` 与配套 `kube-openapi`（`v0.0.0-20260721132016-d427ff9ee9ad`），避免 schema v6 类型不一致。
 - **发布规则**：影响调用方的修复或功能合入 `main` 后打版本标签（兼容修复升 patch，新增能力或 `v0.x` 不兼容调整升 minor 并附迁移说明）；不重写既有标签，每次发版前必须同步检查并更新 [README.md](README.md) 与 [docs/integration-guide.md](docs/integration-guide.md)（能力清单、接入示例、配置边界与发布说明），同时更新示例依赖与 `scripts/gen_code.py`（版本号一致由 `scripts/check.py` 自动校验）。
+
+## v0.19.0 (Unreleased)
+
+升级时核对幂等 409 响应、代理授权回调、诊断端口、启动与关停预算、SDK 默认超时、数据库连接和时间编码。接口替换与存量配置处理见 [v0.19.0 迁移指南](docs/migration-v0.19.md)。
 
 ## v0.18.1
 
@@ -221,9 +227,9 @@ make check-fast  # 本地快速校验：版本一致性 + 全模块测试/格式
 
 ## v0.17.0
 
-- **依赖瘦身与基础包加固（含迁移提示）**：移除 `github.com/go-resty/resty/v2`、`github.com/pkg/errors`、`github.com/mitchellh/mapstructure`、`github.com/gookit/goutil`、`github.com/patrickmn/go-cache` 5 个冗余或停止维护的直接依赖。`version.GetVersionByURL` 改用标准库 `net/http` 并新增 `GetVersionByURLContext`；`errors.Wrap`/`WithMessage` 改用标准库 `%w` 保留错误链；`pkg/struct_formatter` 迁移至 `mapstructure/v2` 并修复 `FormToStringMap` 并发写入调用方指针的竞态；`pkg/cache` 改用标准库懒过期实现，不再泄漏后台清理协程并新增 `Close()`；`pkg/safety` 修复 `PKCS7Padding` 底层切片覆写、`UnPKCS7Padding` 改为恒定时间校验与统一错误并预编译 `IsBase64` 正则。根 `db` 包不再依赖 `go.mongodb.org/mongo-driver` v1（**迁移提示**：MongoDB BSON 时间序列化改用 `mongodb.Time`，MongoDB 错误映射改用新增的 `mongodb.NewError`；`db.Time` 保留 SQL `Value`/`Scan` 兼容）。
+- **依赖瘦身与基础包加固**。移除 Resty v2、`pkg/errors`、`mitchellh/mapstructure`、`goutil` 和 `go-cache` 直接依赖。`version` 改用标准库 HTTP，错误封装改用 `%w`，`pkg/struct_formatter` 迁移至 `mapstructure/v2`，`pkg/cache` 改用惰性过期。MongoDB 从根 `db` 包解耦，BSON 时间与错误映射由 `db/mongodb` 提供。
 - **Console 代理、Pubsub 与多服务 Swagger**：`console` 加固反向代理（支持 `GET`/`POST`/`PUT`/`PATCH`/`DELETE`、按路径段重写 `/api`、封装空响应体 4xx/5xx 避免误报 502、支持 `gzip` 解压与 SSE 实时刷新/清写超时、WebSocket 重路由防 `RawPath` 损坏、移除 `%#v` 防止日志泄露请求头）；`pubsub` 新增可复用连接的 `Publisher`（`NewPublisher`/`NewPublisherWithPort`/`Close`），修复 `OnEventWithGroup` 对空回调返回值与斜杠拼接的处理；`swagger` 新增 `SwaggerWithPrefix` 并在 `conf.HTTPServerConfig` 新增 `SwaggerDocPrefix`，支持多引擎独立 Swagger 文档实例。
-- **示例、代码生成器与检查流水线**：修复 `example-hello-world` CLI `delete` 子命令示例错误；示例 `Makefile` 统一支持 `SWAG` 覆盖/`PATH`/`GOBIN`/`GOPATH/bin`，非 SQLite 示例构建与运行改为 `CGO_ENABLED=0`；`scripts/gen_code.py` 生成的 `go.mod` 对齐模板直接依赖并规范制表符缩进；`scripts/check.py` 新增跨文件发布版本一致性校验 `check_release_versions` 与 `--fast` 无 Docker 快速检查模式（对应根 `Makefile` `make check-fast`），并将 `./pkg/cache`、`./pkg/safety`、`./version`、`./swagger` 纳入 `-race` 覆盖。
+- **示例、代码生成器与检查流水线**。修复 HelloWorld CLI 的 `delete` 示例，统一各示例的 Swagger 工具查找规则，并以 `CGO_ENABLED=0` 构建非 SQLite 示例。生成项目依赖对齐模板，检查脚本加入发布版本一致性检查与 `--fast` 模式。
 
 ### 历史版本摘要
 

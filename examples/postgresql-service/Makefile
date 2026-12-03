@@ -38,5 +38,5 @@ FRAMEWORK_DIR := $(shell $(GO) list -m -f '{{.Dir}}' github.com/FlyTOmeLight/ser
 install-doc:
 	$(GO) install github.com/swaggo/swag/cmd/swag@v1.8.4
 doc:
-	$(SWAG) init -d internal/app/note,sdk/go/notev1,$(FRAMEWORK_DIR)/errors -g controller.go --instanceName=PostgreSQL --parseInternal --outputTypes json,yaml -o doc/openapi
+	$(SWAG) init -d internal/app/note,sdk/go/notev1,$(FRAMEWORK_DIR)/errors,$(FRAMEWORK_DIR)/apierr -g controller.go --instanceName=PostgreSQL --parseInternal --outputTypes json,yaml -o doc/openapi
 	python3 -B scripts/document_defaults.py

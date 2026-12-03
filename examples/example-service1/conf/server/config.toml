@@ -5,6 +5,7 @@ RunMode = "debug"
 [HTTPServer]
 Listen = "127.0.0.1:8080"
 AuthType = "Fake"
+SwaggerDocPrefix = "Example1"
 
 [DB]
 Driver = "SQLite"

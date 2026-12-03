@@ -155,21 +155,23 @@ class GoChecksTest(unittest.TestCase):
             ])
         self.assertEqual(run.call_args_list, expected_calls)
 
-    def test_only_root_module_runs_tidy_gate(self):
+    def test_all_modules_run_tidy_gate(self):
+        modules = (check_script.ROOT, *check_script.EXAMPLES)
         with patch.object(check_script, 'run', return_value='') as run:
-            for module in (check_script.ROOT, *check_script.EXAMPLES):
+            for module in modules:
                 check_script.check_module(module)
 
         tidy_calls = [command for command in run.call_args_list if command.args[:2] == ('go', 'mod')]
-        self.assertEqual(tidy_calls, [call('go', 'mod', 'tidy', '-diff', cwd=check_script.ROOT)])
+        self.assertEqual(tidy_calls, [call('go', 'mod', 'tidy', '-diff', cwd=module) for module in modules])
 
-    def test_root_module_stops_at_failing_tidy_gate(self):
+    def test_module_stops_at_failing_tidy_gate(self):
         failure = subprocess.CalledProcessError(1, ['go', 'mod', 'tidy', '-diff'])
+        module = check_script.EXAMPLES[0]
         with patch.object(check_script, 'run', side_effect=failure) as run:
             with self.assertRaises(subprocess.CalledProcessError):
-                check_script.check_module(check_script.ROOT)
+                check_script.check_module(module)
 
-        run.assert_called_once_with('go', 'mod', 'tidy', '-diff', cwd=check_script.ROOT)
+        run.assert_called_once_with('go', 'mod', 'tidy', '-diff', cwd=module)
 
 
 class CommandFailureTest(unittest.TestCase):

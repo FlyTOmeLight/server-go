@@ -3,6 +3,7 @@
 本文档面向接入 `github.com/FlyTOmeLight/server-go` 的业务服务，串联**工程创建、生产配置、生命周期装配、中间件顺序、全栈能力复用及 Kubernetes 上线规范**，避免各项目重复造轮子。
 
 - 框架能力总览与版本记录见 [README](../README.md)
+- 下文示例对应当前分支，发布依赖仍为 v0.18.1。升级步骤见 [v0.19.0 (Unreleased) 迁移指南](migration-v0.19.md)
 - 目录职责、分层规范、SDK 与 Swagger 约定见 [Go 项目组织约定](go-project-layout.md)
 - 配置占位符与加解密细则见 [conf 占位符文档](../conf/README.md)
 - 数据库事务与死锁重试语义见 [db 事务文档](../db/README.md)
@@ -20,14 +21,14 @@
 | HTTP 托管、健康探针、管理端口分离、TLS/mTLS、H2C | `host` / `httpintegration` | `HTTPHost`、`RegisterHealthCheck`、`AdminListen`、`InstallWithAuth`、`InstallDiagnostics` |
 | 网关可信头、Bearer Token、标准 `net/http` 鉴权接入、内部透传、代理 | `auth` / `middleware` | `TrustedIdentityHeaders`、`BearerTokens`、`HTTPAuthorization`、`InternalPropagatedIdentity`、`Impersonate`、`auth.IdentityFromContext` |
 | CORS、安全响应头、限流、并发上限、请求超时、请求体限制 | `middleware` | `CORS`、`SecurityHeaders`、`RateLimit`、`MaxInFlight`、`RequestTimeout`、`MaxBodyBytes` |
-| POST 接口防重放（单机有界 / 多副本分布式） | `idempotence` / `middleware` | `idempotence.NewWithOptions`、`idempotence.NewRedisStore`、`middleware.Idempotent`、`middleware.IdempotentWithStore` |
+| POST 写接口防止重复执行 | `idempotence` / `idempotence/redisstore` / `middleware` | `idempotence.NewWithOptions`、`redisstore.New`、`middleware.Idempotent`、`middleware.IdempotentWithStore` |
 | 统一错误模型、HTTP/API 错误码转换、`%w` 包装 | `errors` | `errors.NewError`、`Abort`、`AbortWithError`、`ErrorHandler`、`Wrap`、`WithMessage` |
 | 分级分流日志、请求/链路 ID 自动注入、标准库 `slog` 桥接 | `logger` | `NewLogger`、`FromContext`、`WithContext`、`(*Logger).With`、`SlogHandler`、`Slog` |
 | Prometheus 指标隔离注册表、低基数路由模板指标 | `metrics` | `Metrics`、`NewRegistry`、`HandlerFor`、`NewHTTPMetrics` |
 | OpenTelemetry 服务端 span 与出站链路传播 | `middleware` / `sdk` | `middleware.Tracing`（`traceparent` 提取）+ `sdk.Client` 自动注入 |
 | 结构化参数绑定、1 MiB JSON 严格解析、常用正则校验、分页参数 | `pkg/binder` / `sdk` | `binder.Bind(ctx, &req).All()`、`BindJSON`、`QueryLimit`、`PagingRequest`、`DBOrderWithAllowlist` |
 | SSE 实时事件流与写超时控制 | `stream` | `stream.NewSSE`、`Send`、`SendWithID`、`Heartbeat` |
-| HTTP 反向代理与 Swagger/Console FE-OpenAPI 适配 | `proxy` / `console` / `swagger` | `proxy.NewReverseProxy`、`console.RegisterConsoleAPI`、`swagger.SwaggerWithPrefix` |
+| HTTP 反向代理、Console 进程内分发和 Swagger | `proxy` / `console` / `swagger` | `proxy.NewReverseProxy`、`console.RegisterConsoleAPI`、`swagger.SwaggerWithPrefix` |
 | 受保护/公开静态文件托管（防目录遍历/点文件泄露） | `middleware` | `middleware.Asset` |
 | MySQL / PostgreSQL / SQLite / ClickHouse / Kingbase / GaussDB | `db` | `db.Module`、脱敏 SQL 日志、`db.Transaction`（含死锁重试）、`UTCTime`、`db.NewError` |
 | 版本化 SQL / Go 数据库迁移 | `db/migrate` | `LoadFS`、`New`、`NewFromGORM`、`Up`、`Down`、`Status` |
@@ -130,7 +131,7 @@ Services = ["order"]
 
 [HTTPServer]
 Listen = "0.0.0.0:8080"
-AdminListen = "127.0.0.1:9090"   # 可选：启用后 pprof/metrics/swagger 只挂在管理端口（明文 HTTP）
+AdminListen = "127.0.0.1:9090"   # release 开启 pprof 时必填，诊断路由只挂在管理端口（明文 HTTP）
 APIBasePath = ""                 # 统一业务路由前缀，如 "/order"
 AuthType = "AuthCenter"          # Fake | AuthCenter；release 下需配对显式 authenticate handler
 ReadTimeout = 20000              # 毫秒，0 用默认 20000
@@ -226,7 +227,7 @@ import (
 	_ "github.com/FlyTOmeLight/server-go/db/postgres"
 	"github.com/FlyTOmeLight/server-go/db/migrate"
 	"github.com/FlyTOmeLight/server-go/httpintegration"
-	"github.com/FlyTOmeLight/server-go/idempotence"
+	"github.com/FlyTOmeLight/server-go/idempotence/redisstore"
 	"github.com/FlyTOmeLight/server-go/metrics"
 	"github.com/FlyTOmeLight/server-go/middleware"
 	core "github.com/FlyTOmeLight/server-go/pkg"
@@ -261,7 +262,7 @@ func Build(ctx context.Context, runtime *app.Runtime, cfg *Config) error {
 		return err
 	}
 
-	idemStore := idempotence.NewRedisStore(cacheRedis.Redis, idempotence.RedisStoreOptions{
+	idemStore := redisstore.New(cacheRedis.Redis, redisstore.Options{
 		Prefix:  "order-idem",
 		TTL:     24 * time.Hour,
 		LockTTL: time.Minute,
@@ -341,10 +342,10 @@ func SetupHTTP(engine *core.Engine, cfg *conf.Config) error {
 | 入口场景 | 推荐组件 | 关键行为 |
 | --- | --- | --- |
 | API 网关统一鉴权后转发 | `auth.TrustedIdentityHeaders(verify)` | `verify` 验签网关请求头控制权后读取 `x-forge-user-id`/`x-forge-tenant-id`/`x-forge-project-id`，拒绝同名多值头；不写 `KeyImpersonateOrigin*` |
-| 静态服务账号 / Token 鉴权 | `auth.ParseBearerTokens` + `auth.BearerTokens` | 要求每条 token ≥ 24 字符，预计算 SHA-256 摘要进行全量常量时间比对 |
+| 静态服务账号 / Token 鉴权 | `auth.ParseBearerTokens` + `auth.BearerTokens` | 要求每条 token ≥ 24 字符且 `Authorization` 头只有一个值，认证成功后清空残留身份字段 |
 | 复用第三方标准 `net/http` 鉴权中间件 | `middleware.HTTPAuthorization(mw, publish)` | 保留 Gin 包装后的 `ResponseWriter`（支持 Flush/Hijack/状态码），并同步发布身份到 `core.Context` 与标准 `context.Context` |
 | 内部服务透传已验证用户身份 | 上游 `internalsdk.Wrap` + 下游 `auth.BearerTokens` + `auth.InternalPropagatedIdentity` | 读取 `x-impersonate-target-*`，同时写入 `Key*` 与 `KeyImpersonateOrigin*`（`KeyAuthMode = "Internal"`） |
-| 管理员 / 服务代表他人执行操作 | `auth.Impersonate(authorize)` | 保留原操作者于 `KeyImpersonateOrigin*`，将目标身份写入 `Key*`（`KeyAuthMode = "Impersonate"`） |
+| 管理员 / 服务代表他人执行操作 | `auth.Impersonate(authorize)` | 回调核验目标租户、用户、项目。未传目标项目头时清空 `KeyProjectID`，原操作者记录于 `KeyImpersonateOrigin*` |
 
 框架所有鉴权中间件都会调用 `auth.SyncIdentityToRequestContext(c)`，在纯 Go 业务层或存储层可直接通过 `id, ok := auth.IdentityFromContext(ctx)` 获取结构化 `auth.Identity`（无需依赖 `*gin.Context`）。
 
@@ -352,8 +353,9 @@ func SetupHTTP(engine *core.Engine, cfg *conf.Config) error {
 
 `middleware.Idempotent` / `middleware.IdempotentWithStore` 仅在同时满足以下条件时生效：`Method == POST`、`Content-Type == application/json`、请求携带非空 `?clientToken=` 或请求头 `Idempotency-Key`、且经过鉴权存在 `KeyUserID`。
 
-- **单机有界模式**：`idempotence.New(24*time.Hour)`（默认 10,000 条、1 MiB 缓存响应体上限）或 `idempotence.NewWithOptions(opts)`（注意 `Options.MaxBodyBytes <= 0` 时不限制缓存体大小）。
-- **多副本 Redis 模式**（推荐生产多 Pod 服务）：`idempotence.NewRedisStore(client, idempotence.RedisStoreOptions{...})`，通过 `Prefix:SHA256(TenantID, UserID, ProjectID, Method+" "+Path, Token)` 隔离键空间。**注意**：`LockTTL` 必须大于业务接口最长执行耗时。重放时自动过滤 `Date`、`Set-Cookie` 与旧 `Request-ID`，写入当前请求的 `Request-ID`。
+- 单机用 `idempotence.New(24*time.Hour)` 或 `idempotence.NewWithOptions(opts)`，默认 10,000 条，默认响应体上限为 1 MiB。
+- 多副本用 `redisstore.New(client, redisstore.Options{...})`，按租户、用户、项目、HTTP 操作和 token 隔离键空间。`LockTTL` 需覆盖最长业务耗时及 Redis 写回。重放时过滤 `Date`、`Set-Cookie` 和旧 `Request-ID`，写入当前请求的 `Request-ID`。
+- 成功响应超限后保留终态，重复请求返回 `409 IdempotentResponseNotReplayable`。同一个 token 携带不同参数时返回 `409 IdempotentParameterMismatch`。
 
 ```go
 orders.POST("",
@@ -411,6 +413,7 @@ func (c *Controller) Create(ctx *core.Context) {
   `NewSSE` 会在初始化时清除外层 `http.Server.WriteTimeout`，每次 `Send` / `SendWithID` / `Heartbeat` 前设置单次写入超时并立即 `Flush()`，防止空闲等待误触发超时断开。
 - **通用反向代理（`proxy`）**：`proxy.NewReverseProxy("http://upstream:8080")` 校验绝对 URL、自动设置 `X-Forwarded-*` 与 `Host`，复用连接池，失败返回 502。
 - **多服务 Swagger 实例（`swagger`）**：通过 `//go:embed *_swagger.json` 配合 `swagger.Register("Order", swaggerJSON)` 注册静态 OpenAPI 规范（导入 `_ "github.com/FlyTOmeLight/server-go/swagger"` 以启用 `httpintegration` 自动装配），并在配置中指定 `HTTPServer.SwaggerDocPrefix = "Order"`（或直接调用 `swagger.SwaggerWithPrefix("Order")`），避免多服务进程覆盖包级 `swagger.DocPrefix`。如历史代码仍使用 `swaggo/swag` 生成的模板，可空导入 `_ "github.com/FlyTOmeLight/server-go/swagger/swaggo"` 保持回退兼容。
+- **Console 与上传**。Console 在进程内分发到目标 OpenAPI 路由，普通响应的捕获上限为 8 MiB。multipart 默认限制为 32 MiB，`HTTPHost` 注册 `middleware.MultipartCleanup()` 负责在请求处理结束后释放临时文件。
 - **静态资源托管（`middleware.Asset`）**：在配置中通过 `HTTPServer.Assets` 分别声明公开（`AuthEnable = false`）或需鉴权后访问（`AuthEnable = true`）的静态目录；内置基于 `os.OpenRoot` 的路径越权防护、自动拒绝 `.` 开头隐藏文件及目录列表浏览，并设置 `X-Content-Type-Options: nosniff`。
 
 ---
@@ -419,7 +422,7 @@ func (c *Controller) Create(ctx *core.Context) {
 
 - **结构化日志与标准库 `slog`**：
   - `logger.FromContext(ctx)` 自动提取上下文中的 `requestId`、`traceId`、`spanId`。
-  - 需要结构化派生子 logger 或对接第三方使用 `log/slog` 的库时，直接复用 `appLog.With("component", "worker")`、`appLog.SlogHandler()` 或 `appLog.Slog()`（所有 `borrowed` 子 logger 共享父输出文件句柄）。
+  - 通过 `appLog.With("component", "worker")`、`appLog.SlogHandler()` 或 `appLog.Slog()` 复用输出。自行创建根 logger 时，在所有使用方结束后调用 `Close()` 并处理返回的同步和关闭错误。
   - 需要跳过健康检查刷屏或输出请求身份字段时，可在 `SetupHTTP` 或子路由中配合 `middleware.RequestLogWithOptions(middleware.RequestLogOptions{SkipPaths: []string{"/livez", "/readyz"}, IncludeIdentity: true})`。
 - **Prometheus 指标（`metrics`）**：`metrics.NewRegistry()` 创建独立注册表，`metrics.NewHTTPMetrics(reg, "service_prefix")` 基于 Gin 路由模板（`c.FullPath()`，未匹配归一为 `"unmatched"`）采集低基数 QPS、耗时直方图与并发请求数。
 - **OpenTelemetry 链路追踪（`middleware.Tracing` + `sdk`）**：服务端安装 `middleware.Tracing("service-name")` 提取入站 `traceparent` 并开启 `SpanKindServer` span；客户端使用框架 `sdk.Client` / `internalsdk.InternalClient` 调用下游时会自动注入追踪头与 `Request-ID`。
@@ -437,9 +440,9 @@ func (c *Controller) Create(ctx *core.Context) {
   - 错误转换：`db.NewError(err)` 将唯一冲突、记录不存在、非法入参映射为框架标准 `serrors.Error`（保留原始 `%w` 错误链）。
   - 表结构变更使用 `db/migrate`（见第 4.1 节示例），支持 `embed.FS` 读取 `0001_init.up.sql` / `.down.sql`、SHA-256 校验和核对以及 `Up` / `Down(ctx, steps)` / `Status`。
 - **MongoDB (`db/mongodb`)**：
-  - 从 `v0.17.0` 起已与根 `db` 包彻底解耦（纯 SQL 服务不再拉取 `mongo-driver` v1）。MongoDB 业务请使用 `mongodb.Module`（或 `mongodb.NewClientWithConfig`）、`mongodb.Time` 做 BSON 纳秒时间序列化、`mongodb.NewError(err)` 做错误转换以及 `(*mongodb.DB).GetFindOptions(req)` 构造有序分页排序。
+  - 通过 `mongodb.Module` 或 `mongodb.NewClientWithConfig` 使用 MongoDB 驱动 v2。使用 `mongodb.Time` 写入 BSON 纳秒时间，调用 `mongodb.NewError(err)` 转换错误。`(*mongodb.DB).GetFindOptions(req)` 返回驱动 v2 的查找选项构造器。
 - **Redis (`redis`)**：
-  - 允许 Redis 晚就绪或自动重连的场景使用 `redis.Module{Config: &cfg.Redis, Lazy: true}` 或 `redis.NewRedisLazy`；包内直接重 export 了 `redis.XReadArgs` 与常量 `redis.Nil`，业务无需直接引入 `go-redis`。
+  - 允许 Redis 晚就绪或自动重连的场景使用 `redis.Module{Config: &cfg.Redis, Lazy: true}` 或 `redis.NewRedisLazy`。配置至少一个非空 `Addrs`，通过请求 context 控制操作截止时间。
 
 ### 8.2 消息（Dapr PubSub）、定时调度与选主 Worker
 
@@ -459,7 +462,7 @@ func (c *Controller) Create(ctx *core.Context) {
 - **构建业务 SDK（`sdk` / `internalsdk`）**：
   - 使用 `sdk.NewClientWithConfig(&sdk.Config{...})` 复用连接池、代理验证、`Request-ID` 透传、OpenTelemetry 上下文注入与幂等条件重试（`Retry > 0` 时仅对 `GET`/`HEAD`/`OPTIONS`/`PUT`/`DELETE` 或携带 `Idempotency-Key`/`clientToken` 的请求重试 429/5xx）。
   - 请求调用后用 `sdk.Complete(result, err)` 收口处理网络与服务端错误（自动回填响应头 `Request-ID`）；非普通 JSON 失败可用 `sdk.DecodeError` 解码。
-  - 服务间调用传递入站身份时使用 `internalsdk.NewInternalClientWithConfig` 与 `internalsdk.Wrap(client, ginCtx)`。
+  - SDK 默认请求超时为 30 秒。长请求可在 `sdk.Config` 中设置 `Timeout` 或 `NoTimeout`。服务间通过 `internalsdk.Wrap(client, ginCtx)` 创建继承入站上下文的请求，构造方式见 [SDK 迁移说明](migration-v0.19.md#6-go-sdk内部调用与-cli)。
 - **构建业务 CLI（`cli`）**：
   - `cmd := cli.NewCommandLineWithName("myctl")` 创建独立实例（不污染包级全局变量），`cmd.Append(...)` 注册业务子命令；命令内部通过 `client, err := cli.Client(c.Context())` 获取客户端；声明式资源创建通过 `cli.RegisterCommandApplyHandler` 接入内置 `apply -f/-d`。
   - 框架内置 `config get/set/unset`（`0600` 权限保护、敏感字段默认脱敏）、`encrypt --stdin`/管道密文生成、`version` 与多格式打印（`PrintJSON`、`PrintYAML`、`PrintTable`、`PrintCSV`、`PrintMarkdown`）。
@@ -467,7 +470,7 @@ func (c *Controller) Create(ctx *core.Context) {
   - **标识与文件**：`core.NewID("ord")`（8 位随机后缀）、`core.NewUUID()`、`core.RandomString`、`core.NewHashID`/`NewHashIDByObject`、`core.ParseFile`（自动识别 JSON/TOML/YAML）、`core.CreateFileIfNotExist`、`core.StructDecode`。
   - **内存缓存**：`pkg/cache.NewCache`（`sync.RWMutex` + 惰性清理，不泄漏后台 goroutine，支持 `DeleteByPrefix` 与幂等 `Close`）。
   - **数据库通用类型**：`pkg/datatypes.StringMap` 直接持久化 `map[string]string` 为 JSON 文本；`naming` 解析/校验分层资源名（`workspaces/<ws>/...`）。
-  - **其他通用助手**：`pkg/compare`（`IsIncreasing` / 数字字符串友好 `Less`）、`pkg/values`（`GetValueOrDefault` / `GetFirstNonZeroValue` / `First`）、`pkg/safety`（`ValidateCommand` 注入初筛；注：同包 `CBCEncrypter`/`CBCDecrypter` 仅用于兼容旧加密协议，新密文务必使用 `conf.EncryptSecret` AES-GCM）、`version.GetVersionByURLContext`（查询远端服务 `/version`）。
+  - `pkg/compare` 提供 `IsIncreasing` 与支持数字字符串的 `Less`，`pkg/values` 提供默认值和非零值选择，`version.GetVersionByURLContext` 可查询远端 `/version`。
 
 ---
 
@@ -502,18 +505,18 @@ readinessProbe:
 terminationGracePeriodSeconds: 30
 ```
 
-- **下线预算匹配**：`terminationGracePeriodSeconds`（如 30s）须大于 `PreStopDelay`（如 3s）+ HTTP 排空预算（5s）+ `app.Options.CloseTimeout` × 资源步数。
+- `terminationGracePeriodSeconds` 须覆盖 `PreStopDelay`、HTTP 排空与服务和模块的清理预算。`app.Options.CloseTimeout` 同时影响排空和清理，默认 5 秒。
 - **ConfigMap 热更新**：`conf.Manager.Watch` 已原生支持 Kubernetes ConfigMap `..data` 符号链接原子切换与 50ms 防抖；将配置文件挂入独立目录（不要挂载单文件 `subPath`），修改无需重启的可热更新字段可自动生效。
 
 ### 10.2 上线前自查清单
 
 - [ ] `RunMode = "release"`，且 `httpintegration.InstallWithAuth` 已传入显式生产鉴权（未残留 `FakeAuth`）
-- [ ] `HTTPServer.AdminListen` 已独立监听内网地址或仅在安全内网暴露 `/pprof`、`/metrics`、`/swagger`
+- [ ] 已配置独立管理监听，或关闭 `PprofEnable`。按部署要求限制诊断端口的访问来源
 - [ ] `go.mod` 中无指向本地相对路径的 `replace`，引用的 `github.com/FlyTOmeLight/server-go` 为正式发布标签
 - [ ] 需要 SQLite 的二进制保留 `CGO_ENABLED=1`，无 SQLite 服务使用 `CGO_ENABLED=0` 构建
 - [ ] 配置文件中的密码、私钥等通过 `${secret:...}` / `${env:...}` / `${file:...}` 注入，环境变量 `SERVER_SECRET_KEY` 已随 Secret 部署
 - [ ] K8s `livenessProbe` 指向 `/livez`，`readinessProbe` 指向 `/readyz`（需要外部强依赖就绪判断时已注册 `HTTPHost.RegisterHealthCheck`）
-- [ ] 需要跨副本防重放的写接口已挂接 `middleware.IdempotentWithStore`（`RedisStore` 且 `LockTTL` > 最大处理耗时），且位于鉴权之后、处理器之前
+- [ ] 需要跨副本防重的写接口已使用 `middleware.IdempotentWithStore`，在完成本次授权后调用。`LockTTL` 覆盖处理和 Redis 写回
 - [ ] 数据库变更已接入 `db/migrate`，多实例场景确保仅由单一迁移任务/所有者执行 `Up`
 - [ ] 后台业务均通过 `c.Request.Context()` 传递取消与链路上下文，无跨请求引用 `*core.Context`
 - [ ] 全量跑通 `gorgeous -d ./...`、`CGO_ENABLED=1 go test -race ./...` 与 `go vet ./...`

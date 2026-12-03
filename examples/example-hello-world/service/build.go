@@ -6,7 +6,6 @@ import (
 	"github.com/FlyTOmeLight/server-go/app"
 	"github.com/FlyTOmeLight/server-go/db"
 	_ "github.com/FlyTOmeLight/server-go/db/sqlite"
-	"github.com/FlyTOmeLight/server-go/swagger"
 )
 
 type Config struct {
@@ -24,6 +23,5 @@ func Build(ctx context.Context, runtime *app.Runtime, cfg *Config) error {
 	if err != nil {
 		return err
 	}
-	swagger.DocPrefix = "HelloWorld"
 	return runtime.AddService(svc)
 }

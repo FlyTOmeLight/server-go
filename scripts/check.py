@@ -159,8 +159,7 @@ def run(*args, cwd=ROOT, capture=False):
 
 
 def check_module(directory):
-    if directory == ROOT:
-        run('go', 'mod', 'tidy', '-diff', cwd=directory)
+    run('go', 'mod', 'tidy', '-diff', cwd=directory)
     # Compile through the required tests before gorgeous's bounded package load.
     run('go', 'test', '-count=1', './...', cwd=directory)
     diff = run('gorgeous', '-d', './...', cwd=directory, capture=True)
@@ -170,7 +169,7 @@ def check_module(directory):
 
 
 @contextlib.contextmanager
-def running_server(binary, directory, app_name, database=False, postgres=False):
+def running_server(binary, directory, app_name, database=False, postgres=False, swagger_prefix=None):
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))
         port = listener.getsockname()[1]
@@ -180,6 +179,8 @@ def running_server(binary, directory, app_name, database=False, postgres=False):
                f'[HTTPServer]\nListen = "127.0.0.1:{port}"\n')
     if not postgres:
         content += 'AuthType = "Fake"\n'
+    if swagger_prefix:
+        content += f'SwaggerEnable = true\nSwaggerDocPrefix = "{swagger_prefix}"\n'
     if database:
         content += f'[DB]\nDriver = "SQLite"\nDB = "{directory / "smoke.db"}"\nAutoMigrate = true\n'
     if postgres:
@@ -359,9 +360,15 @@ def check_generated(directory, name, modules):
     run('gorgeous', './...', cwd=project, capture=True)
     run('make', 'check', cwd=project)
     run('make', 'package', cwd=project)
-    binary = project / 'output/bin' / f'{name.lower()}-server'
-    with running_server(binary, project, name.lower(), database=True) as endpoint:
+    package = project / 'output'
+    if not (package / 'doc/openapi' / f'{name}_swagger.json').is_file():
+        raise RuntimeError(f'Generated Swagger filename does not match instance {name}')
+    binary = package / 'bin' / f'{name.lower()}-server'
+    with running_server(binary, project, name.lower(), database=True, swagger_prefix=name) as endpoint:
+        document = request_json(endpoint, '/swagger/doc.json')
         for module in modules:
+            if '/v1/Create' + module not in document.get('paths', {}):
+                raise RuntimeError(f'Generated Swagger document is missing {module}')
             prefix = f'/{name.lower()}/internal/v1/'
             body = {'name': 'smoke', 'projectID': 'project1'}
             created = request_json(endpoint, prefix + 'Create' + module + '?clientToken=smoke', body)
