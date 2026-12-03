@@ -1,7 +1,6 @@
 package middleware
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	stderr "errors"
@@ -21,7 +20,7 @@ import (
 
 // Idempotence caches JSON POST responses carrying an idempotency token. Install
 // after all authentication and authorization middleware, before business handlers.
-// Only successful responses are retained; outer error rendering remains in charge.
+// Successful responses and terminal execution failures are retained.
 // Identities must come from verified Gin context keys; requests without a verified
 // identity do not use the cache.
 func Idempotence(controller *idempotence.Controller) core.HandlerFunc {
@@ -34,7 +33,14 @@ func IdempotenceWithStore(store idempotence.Store) core.HandlerFunc {
 }
 
 // IdempotentWithStore wraps the final endpoint handler using the supplied store.
+// Stores can supply a positive MaxBodyBytes() limit. Otherwise it uses 1 MiB.
 func IdempotentWithStore(store idempotence.Store, next core.HandlerFunc) core.HandlerFunc {
+	maxBodyBytes := idempotence.DefaultMaxBodyBytes
+	if limited, ok := store.(interface{ MaxBodyBytes() int }); ok {
+		if limit := limited.MaxBodyBytes(); limit > 0 {
+			maxBodyBytes = limit
+		}
+	}
 	return func(c *core.Context) {
 		clientToken := c.Query(constants.QueryClientToken)
 		if clientToken == "" {
@@ -83,7 +89,7 @@ func IdempotentWithStore(store idempotence.Store, next core.HandlerFunc) core.Ha
 			fingerprint,
 			func() (idempotence.Response, error) {
 				executed = true
-				writer := &idempotenceWriter{ResponseWriter: c.Writer}
+				writer := &idempotenceWriter{ResponseWriter: c.Writer, maxBodyBytes: maxBodyBytes}
 				original := c.Writer
 				c.Writer = writer
 				defer func() { c.Writer = original }()
@@ -93,25 +99,40 @@ func IdempotentWithStore(store idempotence.Store, next core.HandlerFunc) core.Ha
 				}
 				writer.WriteHeaderNow()
 				return idempotence.Response{
-					Status: writer.Status(),
-					Header: writer.header,
-					Body:   writer.body.Bytes(),
+					Status:        writer.Status(),
+					Header:        writer.header,
+					Body:          writer.body,
+					NonReplayable: writer.nonReplayable,
 				}, nil
 			},
 		)
+		if executed {
+			// The original request has already written or queued its response.
+			return
+		}
+		if err == nil && response.NonReplayable {
+			err = idempotence.ErrResponseNotReplayable
+		}
 		if err != nil {
-			if executed {
-				// The original request keeps its error for the outer renderer.
-				return
-			}
 			switch {
 			case stderr.Is(err, idempotence.ErrConflict):
+				errors.AbortWithError(c, errors.ErrorIdempotentParameterMismatch)
+			case stderr.Is(err, idempotence.ErrExecutionFailed):
 				errors.AbortWithError(
 					c,
 					errors.NewError(
 						http.StatusConflict,
-						"IdempotentParameterMismatch",
-						err.Error(),
+						"IdempotentOutcomeUnknown",
+						idempotence.ErrExecutionFailed.Error(),
+					),
+				)
+			case stderr.Is(err, idempotence.ErrResponseNotReplayable):
+				errors.AbortWithError(
+					c,
+					errors.NewError(
+						http.StatusConflict,
+						"IdempotentResponseNotReplayable",
+						idempotence.ErrResponseNotReplayable.Error(),
 					),
 				)
 			case stderr.Is(err, context.Canceled), stderr.Is(err, context.DeadlineExceeded):
@@ -123,8 +144,7 @@ func IdempotentWithStore(store idempotence.Store, next core.HandlerFunc) core.Ha
 						err.Error(),
 					),
 				)
-			case stderr.Is(err, idempotence.ErrClosed), stderr.Is(err, idempotence.ErrCapacity),
-				stderr.Is(err, idempotence.ErrExecutionFailed):
+			case stderr.Is(err, idempotence.ErrClosed), stderr.Is(err, idempotence.ErrCapacity):
 				errors.AbortWithError(
 					c,
 					errors.NewError(
@@ -136,9 +156,6 @@ func IdempotentWithStore(store idempotence.Store, next core.HandlerFunc) core.Ha
 			default:
 				errors.AbortWithError(c, err)
 			}
-			return
-		}
-		if executed {
 			return
 		}
 		copyIdempotenceHeaders(c.Writer.Header(), response.Header)
@@ -168,8 +185,10 @@ func copyIdempotenceHeaders(destination, source http.Header) {
 
 type idempotenceWriter struct {
 	gin.ResponseWriter
-	body   bytes.Buffer
-	header http.Header
+	body          []byte
+	header        http.Header
+	maxBodyBytes  int
+	nonReplayable bool
 }
 
 func (w *idempotenceWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -185,12 +204,31 @@ func (w *idempotenceWriter) WriteHeaderNow() {
 func (w *idempotenceWriter) Write(data []byte) (int, error) {
 	w.WriteHeaderNow()
 	n, err := w.ResponseWriter.Write(data)
-	_, _ = w.body.Write(data[:n])
+	if w.canCapture(n) {
+		w.body = append(w.body, data[:n]...)
+	}
 	return n, err
 }
 
 func (w *idempotenceWriter) WriteString(data string) (int, error) {
-	return w.Write([]byte(data))
+	w.WriteHeaderNow()
+	n, err := w.ResponseWriter.WriteString(data)
+	if w.canCapture(n) {
+		w.body = append(w.body, data[:n]...)
+	}
+	return n, err
+}
+
+func (w *idempotenceWriter) canCapture(size int) bool {
+	if w.nonReplayable {
+		return false
+	}
+	if size > w.maxBodyBytes-len(w.body) {
+		w.nonReplayable = true
+		w.body = nil
+		return false
+	}
+	return true
 }
 
 // Idempotent wraps the final endpoint handler so preceding route-level

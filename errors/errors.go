@@ -78,7 +78,7 @@ func ErrorHandler(config *conf.Config) core.HandlerFunc {
 			c.Set("server.Debug", config.RunMode == conf.RunModeDebug)
 		}
 		if autoHandleErrorPath(config, c.Request.URL.Path) {
-			c.Writer = &statusCodeWriter{ResponseWriter: c.Writer}
+			c.Writer = &statusCodeWriter{ResponseWriter: c.Writer, status: c.Writer.Status()}
 		}
 		c.Next()
 		if lastErr := c.Errors.Last(); lastErr != nil {
@@ -100,14 +100,20 @@ func autoHandleErrorPath(config *conf.Config, path string) bool {
 	return path == prefix || strings.HasPrefix(path, prefix+"/")
 }
 
-// statusCodeWriter changes the wire status while preserving Gin's write state.
+// statusCodeWriter sends HTTP 200 while retaining the logical status for Gin middleware.
 type statusCodeWriter struct {
 	gin.ResponseWriter
+	status int
 }
 
-func (w *statusCodeWriter) WriteHeader(int) { w.ResponseWriter.WriteHeader(http.StatusOK) }
+func (w *statusCodeWriter) WriteHeader(status int) {
+	if status > 0 && !w.Written() {
+		w.status = status
+		w.ResponseWriter.WriteHeader(http.StatusOK)
+	}
+}
 
-func (w *statusCodeWriter) Status() int { return http.StatusOK }
+func (w *statusCodeWriter) Status() int { return w.status }
 
 func (w *statusCodeWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 

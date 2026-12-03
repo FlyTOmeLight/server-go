@@ -213,14 +213,14 @@ func TestControllerEvictsOldestCompletion(t *testing.T) {
 	}
 }
 
-func TestControllerSharesOversizedResponseWithoutCaching(t *testing.T) {
+func TestControllerRetainsOversizedOutcomeForWaitersAndRetries(t *testing.T) {
 	controller := NewWithOptions(Options{MaxEntries: 1, MaxBodyBytes: 3})
 	defer controller.Close()
 	key := Key{Token: "token"}
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	owner := make(chan string, 1)
-	waiter := make(chan string, 1)
+	waiter := make(chan error, 1)
 	waiting := make(chan struct{})
 	execute := func() (Response, error) {
 		close(entered)
@@ -249,7 +249,7 @@ func TestControllerSharesOversizedResponseWithoutCaching(t *testing.T) {
 		t.Fatal("operation did not start")
 	}
 	go func() {
-		response, err := controller.Do(
+		_, err := controller.Do(
 			observedWaitContext{Context: ctx, waiting: waiting},
 			key,
 			[32]byte{},
@@ -258,10 +258,7 @@ func TestControllerSharesOversizedResponseWithoutCaching(t *testing.T) {
 				return Response{}, nil
 			},
 		)
-		if err != nil {
-			t.Error(err)
-		}
-		waiter <- string(response.Body)
+		waiter <- err
 	}()
 	select {
 	case <-waiting:
@@ -276,21 +273,31 @@ func TestControllerSharesOversizedResponseWithoutCaching(t *testing.T) {
 		t.Fatalf("expected capacity error, got %v", err)
 	}
 	close(release)
-	for _, result := range []chan string{owner, waiter} {
-		select {
-		case body := <-result:
-			if body != "large" {
-				t.Fatalf("unexpected body %q", body)
-			}
-		case <-ctx.Done():
-			t.Fatal("operation did not return")
+	select {
+	case body := <-owner:
+		if body != "large" {
+			t.Fatalf("owner got body %q", body)
 		}
+	case <-ctx.Done():
+		t.Fatal("owner did not return")
 	}
-	response, err := controller.Do(ctx, key, [32]byte{}, func() (Response, error) {
-		return Response{Status: http.StatusCreated, Body: []byte("new")}, nil
-	})
-	if err != nil || response.Status != http.StatusCreated {
-		t.Fatalf("oversized response blocked retry: %+v, %v", response, err)
+	select {
+	case err := <-waiter:
+		if !errors.Is(err, ErrResponseNotReplayable) {
+			t.Fatalf("waiter got %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("waiter did not return")
+	}
+	never := func() (Response, error) {
+		t.Error("operation ran while terminal entry occupied capacity")
+		return Response{}, nil
+	}
+	if _, err := controller.Do(ctx, Key{Token: "other"}, [32]byte{}, never); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("new key should fail at capacity with a retained terminal entry: %v", err)
+	}
+	if _, err := controller.Do(ctx, key, [32]byte{}, never); !errors.Is(err, ErrResponseNotReplayable) {
+		t.Fatalf("retry got %v", err)
 	}
 }
 

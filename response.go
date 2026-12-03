@@ -10,6 +10,10 @@ import (
 )
 
 func Abort(c *core.Context, err error) {
+	if err == nil {
+		c.Abort()
+		return
+	}
 	if errDetail, ok := errors.AsType[*serrors.Error](err); ok {
 		c.Status(errDetail.Status)
 		c.Abort()

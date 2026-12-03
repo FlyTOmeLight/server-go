@@ -1,7 +1,9 @@
 package middleware
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,8 +11,10 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/FlyTOmeLight/server-go"
 	"github.com/FlyTOmeLight/server-go/auth"
 	"github.com/FlyTOmeLight/server-go/constants"
+	"github.com/FlyTOmeLight/server-go/errors"
 	core "github.com/FlyTOmeLight/server-go/pkg"
 )
 
@@ -185,5 +189,45 @@ func TestHTTPAuthorizationAbortsRejectedRequests(t *testing.T) {
 	engine.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/resource", nil))
 	if handled || response.Code != http.StatusUnauthorized {
 		t.Fatalf("handled=%v status=%d", handled, response.Code)
+	}
+}
+
+type bufferingAuthorizationWriter struct {
+	gin.ResponseWriter
+	body bytes.Buffer
+}
+
+func (w *bufferingAuthorizationWriter) WriteHeader(status int) {
+	w.ResponseWriter.WriteHeader(status)
+	w.ResponseWriter.WriteHeaderNow()
+}
+
+func (w *bufferingAuthorizationWriter) Write(data []byte) (int, error) {
+	return w.body.Write(data)
+}
+
+func TestHTTPAuthorizationPreservesQueuedErrorWithBufferedWriter(t *testing.T) {
+	engine := gin.New()
+	engine.Use(errors.ErrorHandler(nil))
+	authorize := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			buffered := &bufferingAuthorizationWriter{ResponseWriter: w.(gin.ResponseWriter)}
+			next.ServeHTTP(buffered, r)
+			if buffered.body.Len() > 0 {
+				_, _ = w.Write(buffered.body.Bytes())
+			}
+		})
+	}
+	engine.GET("/", HTTPAuthorization(authorize, nil), func(c *core.Context) {
+		server.Abort(c, errors.NewError(http.StatusForbidden, "Denied", "access denied"))
+	})
+
+	response := httptest.NewRecorder()
+	engine.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
+	var body errors.Error
+	err := json.Unmarshal(response.Body.Bytes(), &body)
+	if err != nil || response.Code != http.StatusForbidden || body.Code != "Denied" ||
+		body.Message != "access denied" || body.StatusCode != http.StatusForbidden {
+		t.Fatalf("response = %d %q, decode error = %v", response.Code, response.Body, err)
 	}
 }

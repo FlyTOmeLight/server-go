@@ -2,6 +2,8 @@ package middleware
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/FlyTOmeLight/server-go/conf"
 	"github.com/FlyTOmeLight/server-go/constants"
 	"github.com/FlyTOmeLight/server-go/errors"
 	"github.com/FlyTOmeLight/server-go/idempotence"
@@ -153,6 +156,109 @@ func TestIdempotenceReplayCompleteResponseAndErrors(t *testing.T) {
 			}
 			if executions != wantExecutions {
 				t.Fatalf("executed %d times, want %d", executions, wantExecutions)
+			}
+		})
+	}
+}
+
+func TestIdempotenceDoesNotCacheLogicalHTTPError(t *testing.T) {
+	controller := idempotence.New(time.Minute)
+	defer controller.Close()
+	engine := gin.New()
+	engine.Use(identityMiddleware, errors.ErrorHandler(&conf.Config{
+		AppName:    "example",
+		HTTPServer: conf.HTTPServerConfig{AltoHandlerAPIError: true},
+	}))
+	const path = "/example/api/create"
+	executions := 0
+	engine.POST(path, Idempotent(controller, func(c *core.Context) {
+		executions++
+		status := http.StatusBadRequest
+		if executions == 3 {
+			status = http.StatusCreated
+		}
+		c.JSON(status, gin.H{"execution": executions})
+	}))
+	for _, wantExecution := range []int{1, 2, 3, 3} {
+		w := httptest.NewRecorder()
+		req := idempotentRequest(path, "tenant", "alice", `{}`)
+		req.Header.Set("Idempotency-Key", "token")
+		engine.ServeHTTP(w, req)
+		if w.Code != http.StatusOK || w.Body.String() != fmt.Sprintf(`{"execution":%d}`, wantExecution) {
+			t.Fatalf("response = %d %s, want HTTP 200 for execution %d", w.Code, w.Body, wantExecution)
+		}
+	}
+	if executions != 3 {
+		t.Fatalf("handler ran %d times, want 3", executions)
+	}
+}
+
+func TestIdempotenceReturnsTerminalConflict(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		body          string
+		panics        bool
+		firstStatus   int
+		retryStatus   int
+		retryAPIError string
+	}{
+		{name: "at limit", body: "123", firstStatus: 201, retryStatus: 201},
+		{name: "over limit", body: "123456", firstStatus: 201, retryStatus: 409, retryAPIError: "IdempotentResponseNotReplayable"},
+		{name: "panic", panics: true, firstStatus: 500, retryStatus: 409, retryAPIError: "IdempotentOutcomeUnknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			controller := idempotence.NewWithOptions(idempotence.Options{MaxBodyBytes: 3})
+			defer controller.Close()
+			engine := gin.New()
+			engine.Use(gin.RecoveryWithWriter(io.Discard), identityMiddleware, errors.ErrorHandler(nil))
+			executions := 0
+			engine.POST("/create", Idempotent(controller, func(c *core.Context) {
+				executions++
+				if tc.panics {
+					panic("unknown effect")
+				}
+				c.Status(http.StatusCreated)
+				writer := c.Writer.(*idempotenceWriter)
+				_, _ = writer.Write([]byte(tc.body[:2]))
+				_, _ = writer.WriteString(tc.body[2:3])
+				_, _ = writer.WriteString(tc.body[3:])
+				if len(writer.body) > 3 || writer.nonReplayable != (len(tc.body) > 3) {
+					t.Errorf(
+						"captured %d bytes, nonReplayable=%v",
+						len(writer.body),
+						writer.nonReplayable,
+					)
+				}
+			}))
+			request := func() *httptest.ResponseRecorder {
+				w := httptest.NewRecorder()
+				req := idempotentRequest("/create", "tenant", "alice", `{}`)
+				req.Header.Set("Idempotency-Key", "token")
+				engine.ServeHTTP(w, req)
+				return w
+			}
+			if first := request(); first.Code != tc.firstStatus || first.Body.String() != tc.body {
+				t.Fatalf("initial response = %d %q", first.Code, first.Body)
+			}
+			retry := request()
+			if retry.Code != tc.retryStatus || executions != 1 {
+				t.Fatalf("retry = %d %q, handler ran %d times", retry.Code, retry.Body, executions)
+			}
+			if tc.retryAPIError == "" {
+				if retry.Body.String() != tc.body {
+					t.Fatalf("replay body = %q, want %q", retry.Body, tc.body)
+				}
+				return
+			}
+			var body errors.Error
+			if err := json.Unmarshal(retry.Body.Bytes(), &body); err != nil ||
+				body.Code != tc.retryAPIError || body.StatusCode != http.StatusConflict {
+				t.Fatalf(
+					"retry body = %q, want %s, decode error = %v",
+					retry.Body,
+					tc.retryAPIError,
+					err,
+				)
 			}
 		})
 	}

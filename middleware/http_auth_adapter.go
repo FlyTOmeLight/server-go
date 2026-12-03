@@ -47,7 +47,8 @@ func HTTPAuthorization(
 				auth.SyncIdentityToRequestContext(c)
 			}
 			c.Next()
-			if wrapped != nil && wrapped.statusSet {
+			// Queued errors still need the outer error handler to render the body.
+			if wrapped != nil && wrapped.statusSet && len(c.Errors) == 0 {
 				wrapped.WriteHeaderNow()
 			}
 		})
