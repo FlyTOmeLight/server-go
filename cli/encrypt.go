@@ -16,9 +16,10 @@ import (
 func NewEncryptCommand() *cobra.Command {
 	var stdin bool
 	cmd := &cobra.Command{
-		Use:   "encrypt",
-		Short: "Encrypt a string, used to generate ${secret: xxx} ciphertext in config files",
-		Args:  cobra.MaximumNArgs(1),
+		Use:         "encrypt",
+		Short:       "Encrypt a string, used to generate ${secret: xxx} ciphertext in config files",
+		Args:        cobra.MaximumNArgs(1),
+		Annotations: map[string]string{resetFlagsAnnotation: "stdin"},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var plaintext string
 			if len(args) == 1 {

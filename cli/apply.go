@@ -37,7 +37,16 @@ type applyRegistrationKey struct{}
 
 // RegisterCommandApplyHandler attaches a domain's apply handler to its command.
 // Append transfers registrations to the owning CommandLine before execution.
-func RegisterCommandApplyHandler(cmd *cobra.Command, kind string, input any, handler func(context.Context, any) error) {
+func RegisterCommandApplyHandler(
+	cmd *cobra.Command,
+	kind string,
+	input any,
+	handler func(context.Context, any) error,
+) error {
+	registered := &ApplyHandler{input: input, contextHandler: handler}
+	if err := registered.validate(kind); err != nil {
+		return err
+	}
 	ctx := cmd.Context()
 	if ctx == nil {
 		ctx = context.Background()
@@ -46,8 +55,20 @@ func RegisterCommandApplyHandler(cmd *cobra.Command, kind string, input any, han
 	if registrations == nil {
 		registrations = make(map[string]*ApplyHandler)
 	}
-	registrations[strings.ToLower(kind)] = &ApplyHandler{input: input, contextHandler: handler}
+	registrations[strings.ToLower(kind)] = registered
 	cmd.SetContext(context.WithValue(ctx, applyRegistrationKey{}, registrations))
+	return nil
+}
+
+func (h *ApplyHandler) validate(kind string) error {
+	if h == nil || (h.handler == nil && h.contextHandler == nil) {
+		return fmt.Errorf("apply handler for %q must not be nil", kind)
+	}
+	input := reflect.ValueOf(h.input)
+	if input.Kind() != reflect.Pointer || input.IsNil() || input.Type().Elem().Kind() != reflect.Struct {
+		return fmt.Errorf("apply input for %q must be a non-nil struct pointer", kind)
+	}
+	return nil
 }
 
 func (h *ApplyHandler) Handle(kind string, meta any) error {
@@ -56,7 +77,9 @@ func (h *ApplyHandler) Handle(kind string, meta any) error {
 
 // HandleContext preserves cancellation while converting metadata for the handler.
 func (h *ApplyHandler) HandleContext(ctx context.Context, kind string, meta any) error {
-	// 反射实现深拷贝
+	if err := h.validate(kind); err != nil {
+		return err
+	}
 	inputType := reflect.TypeOf(h.input).Elem()
 	inputContent := reflect.New(inputType).Interface()
 
@@ -68,7 +91,7 @@ func (h *ApplyHandler) HandleContext(ctx context.Context, kind string, meta any)
 			fmt.Sprintf("json marshal error: %v", err),
 		)
 	}
-	err = json.Unmarshal(buf, &inputContent)
+	err = json.Unmarshal(buf, inputContent)
 	if err != nil {
 		return errors.NewError(
 			http.StatusInternalServerError,
@@ -110,15 +133,16 @@ func getApplyHandler(registered map[string]*ApplyHandler, kind string) (*ApplyHa
 	return applyHandler, nil
 }
 
-func RegisterApplyHandler(kind string, input any, handler HandlerFunc) {
+func RegisterApplyHandler(kind string, input any, handler HandlerFunc) error {
+	registered := &ApplyHandler{input: input, handler: handler}
+	if err := registered.validate(kind); err != nil {
+		return err
+	}
 	handlersMu.Lock()
 	defer handlersMu.Unlock()
 	if handlers == nil {
 		handlers = make(map[string]*ApplyHandler)
 	}
-	kind = strings.ToLower(kind)
-	handlers[kind] = &ApplyHandler{
-		input:   input,
-		handler: handler,
-	}
+	handlers[strings.ToLower(kind)] = registered
+	return nil
 }

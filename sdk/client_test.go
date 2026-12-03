@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,10 +21,9 @@ import (
 
 func TestClonePreservesSettingsAndResourceOwnership(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer token" || r.Header.Get("X-Default") != "default" ||
-			r.Header.Get("X-Signature") != "signed" ||
-			r.URL.Query().Get("key") != "value" {
-			t.Errorf("clone lost request settings: headers=%v query=%v", r.Header, r.URL.Query())
+		if r.Header.Get("Authorization") != "Bearer token" ||
+			r.Header.Get(constants.HeaderRequestID) != "clone-id" {
+			t.Errorf("clone lost authentication or request middleware: headers=%v", r.Header)
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
@@ -39,13 +39,10 @@ func TestClonePreservesSettingsAndResourceOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
-	client.SetHeader("X-Default", "default").SetQueryParam("key", "value")
-	client.AddRequestMiddleware(func(_ *resty.Client, request *resty.Request) error {
-		request.SetHeader("X-Signature", "signed")
-		return nil
-	})
 	clone := client.Clone()
-	if clone.Timeout() != 3*time.Second || clone.RetryCount() != 2 || clone.Transport() != client.Transport() {
+	request := clone.R()
+	if request.Timeout != 3*time.Second || request.RetryCount != 2 ||
+		clone.http.Transport() != client.http.Transport() {
 		t.Fatal("clone lost timeout, retry or transport")
 	}
 	config.Credentials.APIKey = "changed"
@@ -56,7 +53,8 @@ func TestClonePreservesSettingsAndResourceOwnership(t *testing.T) {
 	if err := clone.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := clone.R().SetContext(context.Background()).Get("/"); err != nil {
+	ctx := context.WithValue(t.Context(), constants.KeyRequestID, "clone-id")
+	if _, err := request.SetContext(ctx).Get("/"); err != nil {
 		t.Fatal(err)
 	}
 	if err := client.Close(); err != nil {
@@ -64,6 +62,42 @@ func TestClonePreservesSettingsAndResourceOwnership(t *testing.T) {
 	}
 	if err := client.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestClientDoesNotExposeRestyMutators(t *testing.T) {
+	client := reflect.TypeFor[*Client]()
+	for _, name := range []string{"SetBaseURL", "SetTimeout", "SetTransport", "AddRequestMiddleware"} {
+		if _, ok := client.MethodByName(name); ok {
+			t.Errorf("Client exposes %s", name)
+		}
+	}
+}
+
+func TestClientRequestTimeout(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		timeout   int
+		noTimeout bool
+		want      time.Duration
+	}{
+		{name: "default", want: 30 * time.Second},
+		{name: "custom", timeout: 5, want: 5 * time.Second},
+		{name: "disabled", noTimeout: true},
+		{name: "disabled overrides custom", timeout: 5, noTimeout: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client, err := NewClientWithConfig(&Config{
+				Endpoint: "http://localhost", Timeout: test.timeout, NoTimeout: test.noTimeout,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			if got := client.R().Timeout; got != test.want {
+				t.Fatalf("request timeout = %v, want %v", got, test.want)
+			}
+		})
 	}
 }
 
@@ -96,18 +130,6 @@ func TestNewClientRejectsInvalidConfiguration(t *testing.T) {
 			},
 		},
 		{
-			name: "AKSK",
-			config: &Config{
-				Endpoint: "http://localhost",
-				Credentials: &Credentials{
-					AuthType:        AuthTypeAKSK,
-					AccessKeyId:     "ak",
-					SecretAccessKey: "sk",
-				},
-			},
-			unsupported: true,
-		},
-		{
 			name: "unknown auth",
 			config: &Config{
 				Endpoint:    "http://localhost",
@@ -137,7 +159,7 @@ func TestNewClientAcceptsSupportedProxySchemes(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer client.Close()
-			if got := client.ProxyURL(); got == nil || got.String() != proxy {
+			if got := client.http.ProxyURL(); got == nil || got.String() != proxy {
 				t.Fatalf("proxy = %v, want %s", got, proxy)
 			}
 		})

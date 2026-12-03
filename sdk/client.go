@@ -1,7 +1,6 @@
 package sdk
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -17,24 +16,15 @@ import (
 	"github.com/FlyTOmeLight/server-go/constants"
 )
 
-const (
-	AuthTypeAPIKey = "api_key"
-	AuthTypeAKSK   = "ak_sk"
-)
+const AuthTypeAPIKey = "api_key"
+
+const defaultTimeout = 30 * time.Second
 
 var ErrUnsupportedAuth = errors.New("SDK authentication mode is not implemented")
 
 type Credentials struct {
-	// 通用字段
 	AuthType string
-
-	// API Key 方式
-	APIKey string
-
-	// AK/SK 方式
-	AccessKeyId string
-
-	SecretAccessKey string
+	APIKey   string
 }
 
 type Config struct {
@@ -43,32 +33,49 @@ type Config struct {
 
 	ProxyURL string
 	Retry    int
-	Timeout  int
+
+	// Timeout is the request timeout in seconds. Zero defaults to 30 seconds.
+	Timeout int
+
+	// NoTimeout disables the request timeout, including an explicit Timeout.
+	NoTimeout bool
 
 	Credentials *Credentials
 }
 
+// Client sends HTTP requests using Resty's Request and Response types as its
+// long-term HTTP contract.
 type Client struct {
-	*resty.Client
-	Config    *Config
+	http *resty.Client
+
+	// Config holds the construction settings. Treat it as read-only.
+	Config *Config
+
 	borrowed  bool
 	closeOnce sync.Once
 	closeErr  error
 }
 
-// Clone preserves the Resty settings and borrows the original client's resources.
-// Call it only during setup, before either client is used concurrently. Close the
-// original client after all clones have finished using it.
+// R creates a new request with independent request settings.
+func (c *Client) R() *resty.Request {
+	return c.http.R()
+}
+
+// Clone copies the configuration and borrows the original client's HTTP resources.
+// Close the original client after all clones have finished using it.
 func (c *Client) Clone() *Client {
-	return &Client{Client: c.Client.Clone(context.Background()), Config: copyConfig(c.Config), borrowed: true}
+	return &Client{http: c.http, Config: copyConfig(c.Config), borrowed: true}
 }
 
 // Close releases resources owned by this client. Borrowed clones do not own them.
 func (c *Client) Close() error {
-	if c == nil || c.borrowed {
+	if c == nil || c.http == nil || c.borrowed {
 		return nil
 	}
-	c.closeOnce.Do(func() { c.closeErr = c.Client.Close() })
+	c.closeOnce.Do(func() {
+		c.closeErr = c.http.Close()
+		c.http.Client().CloseIdleConnections()
+	})
 	return c.closeErr
 }
 
@@ -118,8 +125,12 @@ func NewClientWithConfig(config *Config) (*Client, error) {
 	if config.ProxyURL != "" {
 		client = client.SetProxy(config.ProxyURL)
 	}
-	if config.Timeout > 0 {
-		client = client.SetTimeout(time.Duration(config.Timeout) * time.Second)
+	if !config.NoTimeout {
+		timeout := defaultTimeout
+		if config.Timeout > 0 {
+			timeout = time.Duration(config.Timeout) * time.Second
+		}
+		client.SetTimeout(timeout)
 	}
 
 	if config.Retry > 0 {
@@ -140,7 +151,7 @@ func NewClientWithConfig(config *Config) (*Client, error) {
 		client = client.SetAuthToken(config.Credentials.APIKey)
 	}
 
-	return &Client{Client: client, Config: config}, nil
+	return &Client{http: client, Config: config}, nil
 }
 
 func canRetry(request *resty.Request) bool {

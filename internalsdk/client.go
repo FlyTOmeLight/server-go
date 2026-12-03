@@ -19,36 +19,11 @@ type InternalClient struct {
 type InternalClientConfig struct {
 	*sdk.Config
 	EnableImpersonate bool
-	EnableIdempotence bool
-	EnableSTS         bool
-	STSDuration       int
-	STSACL            string
-}
-
-// Deprecated: AK/SK authentication is not implemented; use NewInternalClientWithConfig.
-func NewInternalClient(ak, sk, endpoint string) (*InternalClient, error) {
-	return NewInternalClientWithConfig(&InternalClientConfig{
-		Config: &sdk.Config{
-			Endpoint: endpoint,
-			Timeout:  30,
-			Credentials: &sdk.Credentials{
-				AuthType:        sdk.AuthTypeAKSK,
-				AccessKeyId:     ak,
-				SecretAccessKey: sk,
-			},
-		},
-	})
 }
 
 func NewInternalClientWithConfig(config *InternalClientConfig) (*InternalClient, error) {
 	if config == nil {
 		return nil, errors.New("internal SDK config is required")
-	}
-	if config.EnableSTS {
-		return nil, errors.New("internal SDK STS authentication is not implemented")
-	}
-	if config.EnableIdempotence {
-		return nil, errors.New("internal SDK idempotence is not implemented")
 	}
 	client, err := sdk.NewClientWithConfig(config.Config)
 	if err != nil {

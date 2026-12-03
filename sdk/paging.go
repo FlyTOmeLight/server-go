@@ -90,7 +90,12 @@ func (r PagingRequest) GetPageSize() int {
 }
 
 func (r PagingRequest) Offset() int {
-	return (r.GetPageNo() - 1) * r.GetPageSize()
+	pageIndex := r.GetPageNo() - 1
+	pageSize := r.GetPageSize()
+	if pageIndex > math.MaxInt/pageSize {
+		return math.MaxInt
+	}
+	return pageIndex * pageSize
 }
 
 func (r PagingRequest) Limit() int {
@@ -108,7 +113,9 @@ func (r PagingRequest) GetOrder() string {
 	return OrderDESC
 }
 
-// DBOrder 数据库排序语句
+// DBOrder returns an SQL order clause for a trusted field name. Character
+// filtering alone does not validate columns. Use DBOrderWithAllowlist for
+// user-provided fields.
 func (r PagingRequest) DBOrder() string {
 	column := re.ReplaceAllString(r.OrderBy, "")
 	if column == "" {
